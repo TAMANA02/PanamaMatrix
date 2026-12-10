@@ -2,7 +2,7 @@
 
 **Domain:** Quantitative Finance and High-Performance Computing (HPC)  
 **Project Track:** Project 2 from `PROJECT.pdf` (Advanced Java Engineering, Vol. IV)  
-**Current Repository Status:** Early setup / documentation stage on branch `intern-arman` (no application source code or root Maven build has been merged into `main` or `intern-arman` yet; an early Week 1 memory-allocation prototype exists on the unmerged remote branch `origin/intern-Shatrughna`).
+**Current Repository Status:** Initial project setup and documentation stage (root Maven build and application source code are planned and not yet merged into `main`).
 
 ---
 
@@ -75,7 +75,7 @@ Per `PROJECT.pdf` (Official Project Requirements), PanamaMatrix aims to:
 
 | Technology | Role in PanamaMatrix | Status / Notes |
 |---|---|---|
-| **Java / JDK 25** | Core language and runtime (`java.lang.foreign` finalized; Vector API incubating) | Official target in `PROJECT.pdf` and `origin/intern-Shatrughna` `pom.xml` (needs team standardization) |
+| **Java / JDK 25** | Core language and runtime (`java.lang.foreign` finalized; Vector API incubating) | Official target in `PROJECT.pdf` (needs team standardization) |
 | **Foreign Function & Memory (FFM) API** | Safe off-heap memory management and direct native C interop (`java.lang.foreign`) | Official requirement |
 | **Arena** | Deterministic lifecycle scope for allocating and freeing native memory | Official requirement |
 | **MemorySegment** | Bounds-checked view over contiguous off-heap (or heap) memory | Official requirement |
@@ -85,7 +85,7 @@ Per `PROJECT.pdf` (Official Project Requirements), PanamaMatrix aims to:
 | **FloatVector.SPECIES_256** | 256-bit vector shape representing **8 single-precision `float` lanes** per vector | Official requirement (hardware execution cycles depend on CPU microarchitecture and memory bandwidth, not a fixed 1-cycle guarantee) |
 | **LMAX Disruptor** | Lock-free Ring Buffer with preallocated event slots for low-latency tick ingestion | Official requirement (`PROJECT.pdf` Week 3 / Key Modules) |
 | **Generational ZGC** | Low-latency garbage collector for remaining on-heap JVM objects | Official requirement (in JDK 25, ZGC is exclusively generational via `-XX:+UseZGC`) |
-| **Maven** | Build lifecycle, compiler flags, dependency management, and test execution | Used in `origin/intern-Shatrughna` prototype; root `pom.xml` pending |
+| **Maven** | Build lifecycle, compiler flags, dependency management, and test execution | Root `pom.xml` pending |
 | **JUnit** | Unit tests and numerical correctness checks (e.g., scalar vs. SIMD parity) | Proposed standard test framework (`pom.xml` dependency pending) |
 | **JMH** | Microbenchmark harness for reliable scalar vs. SIMD vs. native throughput measurement | Proposed (optional, if adopted by the team) |
 | **JDK Flight Recorder (JFR)** | Low-overhead runtime profiling for ZGC pauses, allocations, and CPU hotspots | Recommended JDK built-in diagnostic tool |
@@ -255,21 +255,22 @@ Do not confuse the **runtime execution order** above with the **4-week developme
 
 ## 8. Project Structure
 
-### Actual Current Repository Structure (Branch `intern-arman` / `main`)
+### Current Repository Structure (`main`)
 
-Verified directly from the checked-out workspace:
+Verified from the current workspace:
 
 ```text
 PanamaMatrix/
+├── .gitignore                                 # Excludes build artifacts, IDE files, and local Docs/
 ├── README.md                                  # Root project documentation (this file)
-└── Docs/                                      # Currently untracked locally (not yet committed to Git)
+└── Docs/                                      # Local-only project documents (git-ignored, not pushed)
     ├── PROJECT.pdf                            # Official Infotact Project Document (Vol. IV)
     ├── Infotact_Solutions_Internship_Handbook.pdf  # Official SOP, GitHub rules & scoring guide
     └── ARCHITECTURE/
         └── Architecture.webp                  # Initial reference diagram (superseded by Mermaid diagram)
 ```
 
-> **Note on Unmerged Branch Content:** Remote branch `origin/intern-Shatrughna` (commit `9fb59de`) contains an early standalone prototype directory `OffHeapEngine/` (`pom.xml` targeting Java 25, `src/main/java/MemoryAllocation.java`, and `src/test/java/MemoryAllocation.java`). It has **not** been merged into `main` or `intern-arman`. There is currently **no** root `pom.xml`, Java source code, JUnit tests, or C source code on `main` or `intern-arman`.
+> **Note:** There is currently **no** root `pom.xml`, Java source code, JUnit tests, or C source code merged into `main` yet.
 
 ### Proposed Target Project Structure (Not Yet Created)
 
@@ -304,7 +305,7 @@ PanamaMatrix/                                  # [PROPOSED]
 
 | Requirement | Project Target | Local Verification Status |
 |---|---|---|
-| **Java Development Kit** | **JDK 25** (required by `PROJECT.pdf` and `origin/intern-Shatrughna` `pom.xml`) | Local PATH currently has `OpenJDK 17.0.20.1`; JDK 25 must be installed/configured by contributors |
+| **Java Development Kit** | **JDK 25** (required by `PROJECT.pdf`) | Local PATH currently has `OpenJDK 17.0.20.1`; JDK 25 must be installed/configured by contributors |
 | **Apache Maven** | **Maven 3.9+** (recommended for JDK 25 support) | `mvn -version` returned `Access is denied` in this environment; unverified |
 | **Native C Compiler** | **GCC / Clang** (Linux/macOS) or **MSVC (`cl.exe`) / MinGW-w64 / Clang** (Windows) | Not found on PATH (`gcc` and `clang` unavailable locally) |
 | **System RAM** | **8 GB+ recommended** (at least >2 GB free physical RAM for the 2 GB off-heap allocation exercise) | Requires runtime check per developer machine |
@@ -318,13 +319,13 @@ Because PanamaMatrix uses the incubating Vector API and restricted native FFM do
 - **Native Access Permission:** `--enable-native-access=ALL-UNNAMED` (or the named application module if modularized) to allow `Linker` downcalls without restricted-method warnings or errors.
 - **Generational ZGC (JDK 25):** `-XX:+UseZGC` (in JDK 25, ZGC is exclusively generational; `-XX:+ZGenerational` was removed in JDK 24 and is no longer used).
 
-> **Setup Status:** **Pending.** Neither a root `pom.xml` nor a compiled CLI exists on `main` or `intern-arman` yet.
+> **Setup Status:** **Pending.** Neither a root `pom.xml` nor a compiled CLI exists in `main` yet.
 
 ---
 
 ## 10. Build and Execution
 
-> **Verification Notice:** None of the build, test, CLI, or benchmark commands below could be executed in the current repository because `main` and `intern-arman` do not yet contain a root `pom.xml`, Java source files, or native C code, and JDK 25 / Maven / C compilers were not active on PATH during inspection. Mark these commands as **Planned / Unverified** until code is merged and tested.
+> **Verification Notice:** None of the build, test, CLI, or benchmark commands below could be executed in the current repository because `main` does not yet contain a root `pom.xml`, Java source files, or native C code, and JDK 25 / Maven / C compilers were not active on PATH during inspection. Mark these commands as **Planned / Unverified** until code is merged and tested.
 
 ### 1. Check Toolchain Versions (Run Locally)
 
@@ -394,7 +395,7 @@ Aligned with `PROJECT.pdf` (pp. 3–4) and `Infotact_Solutions_Internship_Handbo
 
 | Phase | Dates (Handbook Cycle) | Track A: High-Performance Engineering | Track B: Financial Math & Integration | Current Status |
 |---|---|---|---|---|
-| **Week 1** | 5th – 11th | **Off-Heap Allocation:** Allocate a ~2 GB contiguous `MemorySegment` outside the JVM heap; write and verify `float` data safely. | **Algorithm Baseline:** Implement a standard scalar Java array Monte Carlo pricing simulation for baseline timing. | `In Progress` (early `OffHeapEngine` prototype on `origin/intern-Shatrughna`; not on `main`) |
+| **Week 1** | 5th – 11th | **Off-Heap Allocation:** Allocate a ~2 GB contiguous `MemorySegment` outside the JVM heap; write and verify `float` data safely. | **Algorithm Baseline:** Implement a standard scalar Java array Monte Carlo pricing simulation for baseline timing. | `Planned` |
 | **Week 2** | 12th – 18th | **Vectorization:** Rewrite core mathematical loops using the Vector API (`FloatVector`) for parallel element-wise operations. | **C-Library Binding:** Use `Linker` and `SymbolLookup` to invoke a native C math library directly from Java using off-heap pointers. | `Planned` |
 | **Mid-Project Review** | 20th – 27th | **SIMD Audit:** Benchmark Vector API vs. scalar baseline (target: 4x–8x mathematical speedup). | **Memory Leak Check:** Prove that closing the `Arena` scope releases off-heap memory back to the OS immediately without GC. | `Planned` |
 | **Week 3** | 19th – 25th | **Data Ingestion:** Build the Disruptor market-data pipeline; write mock stock ticks into off-heap `MemorySegment` buffers. | **Financial Formulas:** Implement Greeks calculations (`Delta`, `Vega`, `Theta`; `Gamma` pending confirmation) using the vectorized math engine. | `Planned` |
@@ -410,7 +411,7 @@ The following metrics are **target goals** from `PROJECT.pdf` that must be measu
 | Metric | Project Target | Measurement / Verification Method | Current Status |
 |---|---|---|---|
 | **Portfolio Size** | **100,000 derivatives** | End-to-end portfolio pricing run | `Planned` |
-| **Off-Heap Allocation Exercise** | **~2 GB contiguous native RAM** | `Arena` + `MemorySegment` byte size, OS Task Manager, and `jcmd <PID> VM.native_memory` | `In Progress` (prototype on `origin/intern-Shatrughna`) |
+| **Off-Heap Allocation Exercise** | **~2 GB contiguous native RAM** | `Arena` + `MemorySegment` byte size, OS Task Manager, and `jcmd <PID> VM.native_memory` | `Planned` |
 | **SIMD Vector Width** | **256-bit (`FloatVector.SPECIES_256`, 8 `float` lanes)** | `FloatVector.SPECIES_256.length()` and JIT/benchmark checks on AVX2+ CPU | `Planned` |
 | **SIMD Speedup** | **4x – 8x** over scalar Java array baseline | Paired timing / JMH benchmarks comparing scalar vs. Vector API kernels | `Planned` |
 | **Ring Buffer Ingestion** | **Microsecond-level** tick ingestion latency | Timestamped Disruptor publish-to-off-heap-write latency percentiles | `Planned` |
@@ -420,23 +421,16 @@ The following metrics are **target goals** from `PROJECT.pdf` that must be measu
 
 ## 13. GitHub Collaboration Workflow
 
-### Branch Structure & Cleanup Note
+### Branching & Pull Request Model
 
-Following the Infotact Internship Handbook, each teammate works on their own individual branch, and **`main` is reserved for reviewed, merged team progress**.
-
-**Proposed Canonical Branch Names** *(pending Team Lead confirmation)*:
+Following the Infotact Internship Handbook, contributors work on their own feature/individual branch, and **`main` is reserved for reviewed, merged team progress**:
 
 - `main` — Protected integration branch containing reviewed, merged code (Team Lead merges PRs).
-- `intern-tamanna` — Individual branch for Tamanna *(does not yet exist on `origin`)*.
-- `intern-rajan` — Individual branch for Rajan *(currently `origin/intern-Rajan` exists with capital `R`)*.
-- `intern-shatrughna` — Individual branch for Shatrughna *(currently `origin/intern-Shatrughna` and `origin/intern-Shatrughna19` both exist)*.
-- `intern-arman` — Individual branch for Arman *(currently `origin/intern-Arman` exists with capital `A`; lowercase `origin/intern-arman` was removed, while local `intern-arman` is checked out)*.
-
-> **Pending Cleanup:** The Team Lead should confirm whether all personal branches will standardize on lowercase names (`intern-tamanna`, `intern-rajan`, `intern-shatrughna`, `intern-arman`) and clean up case-variant or duplicate remote branches (`origin/intern-Shatrughna19`, etc.).
+- `<your-branch-name>` — Individual contributor branch for feature development and daily commits.
 
 ### Standard Contribution Flow
 
-1. **Always work on your assigned individual branch** (never develop directly on `main` when working in a team; the handbook permits direct `main` commits only for a confirmed solo worker).
+1. **Always work on your own branch** (never develop directly on `main` when working in a team; the handbook permits direct `main` commits only for a confirmed solo worker).
 2. **Pull latest `main` changes regularly** to avoid merge conflicts.
 3. **Make meaningful daily commits** to your own branch.
 4. **Open a Pull Request (PR) against `main`** when a feature/task is ready.
@@ -449,8 +443,8 @@ Following the Infotact Internship Handbook, each teammate works on their own ind
 git branch
 git status
 
-# 2. Switch to your personal branch (example: intern-arman)
-git checkout intern-arman
+# 2. Switch to your contributor branch
+git checkout <your-branch-name>
 
 # 3. Sync updates from main into your branch before starting work
 git fetch origin
@@ -510,7 +504,7 @@ To verify correctness and performance targets, the project should implement auto
 
 | # | Area | Risk / Unresolved Question | Status |
 |---|---|---|---|
-| 1 | **JDK Standardization** | Local/team environments may have older JDKs installed (e.g., JDK 17 observed locally), while `PROJECT.pdf` and `origin/intern-Shatrughna` target **JDK 25**. | **Pending team standardization** |
+| 1 | **JDK Standardization** | Local/team environments may have older JDKs installed (e.g., JDK 17 observed locally), while `PROJECT.pdf` targets **JDK 25**. | **Pending team standardization** |
 | 2 | **Vector API Incubator Flags** | `jdk.incubator.vector` requires explicit `--add-modules jdk.incubator.vector` in Maven compiler, test runner, IDE, and `java` runtime commands. | **Pending root `pom.xml` setup** |
 | 3 | **Native C Toolchain on Windows** | Windows contributors need a compatible C compiler (MSVC, MinGW-w64, or Clang) and matching ABI (x64) to compile `.dll` libraries for FFM. | **Pending team setup guide** |
 | 4 | **CPU SIMD Hardware Support** | Older or virtualized CPUs without AVX2/AVX-512 may not achieve 4x–8x speedup with `FloatVector.SPECIES_256`. | **Hardware risk — needs per-machine check** |
@@ -519,7 +513,7 @@ To verify correctness and performance targets, the project should implement auto
 | 7 | **Exact Greeks Scope** | `PROJECT.pdf` mentions `Delta, Gamma` on p. 3 and `Delta, Vega, Theta` on p. 4. | **Pending mentor confirmation** |
 | 8 | **Native Library Choice** | Decide between writing a small custom C math library vs. bundling/installing OpenBLAS or another external BLAS library across Windows/Linux/macOS. | **Pending team/mentor decision** |
 | 9 | **Disruptor Event Design** | Finalize event struct fields, Ring Buffer size (power of 2), wait strategy (`YieldingWaitStrategy` vs. `BusySpinWaitStrategy` vs. `SleepingWaitStrategy`), and batch-write layout into `MemorySegment`. | **Pending Week 3 design** |
-| 10 | **Git Branch Cleanup & `Docs/` Tracking** | Remote currently has case-variant/duplicate branches (`intern-Arman`, `intern-Rajan`, `intern-Shatrughna`, `intern-Shatrughna19`), `intern-tamanna` is missing, `origin/intern-Shatrughna` has an unmerged `OffHeapEngine/` prototype, and `Docs/` is currently untracked locally. | **Pending Team Lead action** |
+| 10 | **Local `Docs/` Exclusion** | Project PDFs in `Docs/` are excluded via `.gitignore` and kept local rather than pushed to GitHub. | **Configured locally** |
 
 ---
 
@@ -527,7 +521,7 @@ To verify correctness and performance targets, the project should implement auto
 
 ### Repository Documents
 
-> **Note:** The `Docs/` directory is currently present locally in the workspace (`?? Docs/` in `git status`) and has **not** yet been committed to Git. Confirm with the Team Lead/mentor before committing PDFs to the public/shared repository.
+> **Note:** The `Docs/` directory is kept local-only and excluded via `.gitignore` (not pushed to GitHub). Relative links below resolve only in local workspaces that contain `Docs/`.
 
 - [PROJECT.pdf](Docs/PROJECT.pdf) — Official Infotact Solutions project specification (*Advanced Java Engineering, Vol. IV*).
 - [Infotact_Solutions_Internship_Handbook.pdf](Docs/Infotact_Solutions_Internship_Handbook.pdf) — Official internship SOP (v1.1), review calendar, commit rules, and evaluation rubric.
@@ -553,11 +547,11 @@ To verify correctness and performance targets, the project should implement auto
 
 Status convention: `Planned` → `In Progress` → `Implemented` → `Tested`
 
-| Component / Deliverable | Status on `main` / `intern-arman` | Notes |
+| Component / Deliverable | Status (`main`) | Notes |
 |---|---|---|
-| Root `README.md` documentation | `Implemented` | Updated to reflect official docs, architecture, workflow, and repo state |
-| Root Maven configuration (`pom.xml`) | `Planned` | Prototype `OffHeapEngine/pom.xml` exists only on `origin/intern-Shatrughna` |
-| Module 1: Foreign Memory Manager (2 GB Off-Heap) | `In Progress` *(on separate branch)* | Early `MemoryAllocation.java` prototype on `origin/intern-Shatrughna`; not merged or JUnit-tested |
+| Root `README.md` & `.gitignore` | `Implemented` | Project documentation and local `Docs/` exclusion configured |
+| Root Maven configuration (`pom.xml`) | `Planned` | Not yet present on `main` |
+| Module 1: Foreign Memory Manager (2 GB Off-Heap) | `Planned` | Not yet merged into `main` |
 | Scalar Monte Carlo & Black-Scholes Baseline | `Planned` | Not yet present in repository |
 | Module 2: SIMD Math Engine (`FloatVector.SPECIES_256`) | `Planned` | Not yet present in repository |
 | Module 3: Native C Library & FFM Bindings | `Planned` | Not yet present in repository |

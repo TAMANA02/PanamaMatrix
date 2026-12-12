@@ -155,15 +155,5 @@ public class OffHeapTickStorage
         return tickCount;
     }
 
-    @Override
-    public void allocateMemory() {
-        // TODO Auto-generated method stub
-        throw new UnsupportedOperationException("Unimplemented method 'allocateMemory'");
-    }
 
-    @Override
-    public void close() {
-        // TODO Auto-generated method stub
-        throw new UnsupportedOperationException("Unimplemented method 'close'");
-    }
 }

@@ -7,7 +7,7 @@ import Exception.MemoryAllocationException;
 public class MemoryAllocation implements AutoCloseable {
 
     protected static final long TWO_GB_BYTES =
-            2L * 1024L * 1024L * 1024L;
+            256L * 1024L * 1024L ;
 
     protected static final long CACHE_LINE_ALIGNMENT = 64L;
 
@@ -42,7 +42,7 @@ public class MemoryAllocation implements AutoCloseable {
             this.offHeapBlock = newBlock;
 
             System.out.println(
-                    "Successfully allocated 2 GB off-heap memory."
+                    "Successfully allocated "+TWO_GB_BYTES+" Bytes of off heap memory"
             );
 
         } catch (IllegalArgumentException |

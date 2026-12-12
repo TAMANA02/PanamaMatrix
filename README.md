@@ -2,7 +2,7 @@
 
 **Domain:** Quantitative Finance and High-Performance Computing (HPC)  
 **Project Track:** Project 2 from `PROJECT.pdf` (Advanced Java Engineering, Vol. IV)  
-**Current Repository Status:** Initial project setup and documentation stage (root Maven build and application source code are planned and not yet merged into `main`).
+**Current Repository Status:** Initial project setup and documentation stage. Project documentation (`README.md`), ignore rules (`.gitignore`), and the architecture visual reference asset are in place; the root Maven build (`pom.xml`) and all application modules remain `Planned`.
 
 ---
 
@@ -48,7 +48,7 @@ In quantitative finance, risk engines run heavy mathematical workloads such as *
 - **LMAX Disruptor:** Ingests simulated stock ticks through a preallocated, lock-free Ring Buffer before copying tick fields into off-heap memory.
 - **Generational ZGC:** Manages any remaining on-heap Java objects (CLI, configuration, Disruptor wrappers, and reports) with a sub-millisecond pause target.
 
-> **Scope Note:** Throughout this README, **official requirements** from [PROJECT.pdf](Docs/PROJECT.pdf) and [Infotact_Solutions_Internship_Handbook.pdf](Docs/Infotact_Solutions_Internship_Handbook.pdf) are separated from **proposed team conventions** and **items awaiting mentor or team confirmation**.
+> **Scope Note:** Throughout this README, **official requirements** from `PROJECT.pdf` and `Infotact_Solutions_Internship_Handbook.pdf` (original project documents maintained locally and not included in this repository) are separated from **proposed team conventions** and **items awaiting mentor or team confirmation**.
 
 ---
 
@@ -57,7 +57,7 @@ In quantitative finance, risk engines run heavy mathematical workloads such as *
 Per `PROJECT.pdf` (Official Project Requirements), PanamaMatrix aims to:
 
 - Process a portfolio of **100,000 derivatives** for real-time style risk calculation.
-- Complete an off-heap allocation exercise reserving approximately **2 GB** of contiguous RAM outside the JVM heap using `MemorySegment` and `Arena`, verifying instant release on `Arena` close without GC.
+- Complete an off-heap allocation exercise reserving approximately **2 GB** of contiguous RAM outside the JVM heap using `MemorySegment` and `Arena`, verifying that `Arena.close()` deterministically releases associated native allocations without waiting for garbage collection (OS-reported memory usage may not decrease immediately).
 - Implement a **Monte Carlo pricing simulation** using standard scalar Java arrays as a performance and correctness baseline.
 - Implement **Black-Scholes** option pricing.
 - Calculate required **financial Greeks** (see [Section 6](#6-financial-algorithms) for pending scope confirmation).
@@ -67,7 +67,7 @@ Per `PROJECT.pdf` (Official Project Requirements), PanamaMatrix aims to:
 - Configure **Generational ZGC** for remaining on-heap objects.
 - Provide a **command-line interface (CLI)** that triggers calculations and outputs formatted **latency and throughput reports**.
 
-> **Important:** All latency, memory, and speedup numbers listed in this document are **project targets**, not guaranteed or measured results. None of the end-to-end benchmarks have been executed on `main` yet.
+> **Important:** All latency, memory, and speedup numbers listed in this document are **project targets**, not guaranteed or measured results. None of the end-to-end benchmarks have been implemented or executed yet.
 
 ---
 
@@ -75,13 +75,13 @@ Per `PROJECT.pdf` (Official Project Requirements), PanamaMatrix aims to:
 
 | Technology | Role in PanamaMatrix | Status / Notes |
 |---|---|---|
-| **Java / JDK 25** | Core language and runtime (`java.lang.foreign` finalized; Vector API incubating) | Official target in `PROJECT.pdf` (needs team standardization) |
+| **Java / JDK 25 LTS** | Officially finalized and mandatory compiler and runtime baseline for all four team members (`java.lang.foreign` finalized; Vector API incubating) | Mandatory team baseline (verify each contributor's local JDK 25 installation) |
 | **Foreign Function & Memory (FFM) API** | Safe off-heap memory management and direct native C interop (`java.lang.foreign`) | Official requirement |
 | **Arena** | Deterministic lifecycle scope for allocating and freeing native memory | Official requirement |
 | **MemorySegment** | Bounds-checked view over contiguous off-heap (or heap) memory | Official requirement |
-| **Linker API** | Creates Java `MethodHandle` downcalls to native C functions without JNI | Official requirement |
+| **Linker API** | Creates Java `MethodHandle` downcalls to native C functions without JNI | Official requirement (requires `--enable-native-access=ALL-UNNAMED`) |
 | **SymbolLookup** | Locates native C function symbols in loaded shared libraries | Official requirement |
-| **Vector API** | Expresses explicit SIMD operations (`jdk.incubator.vector`, JEP 508 in JDK 25) | Official requirement (incubator module) |
+| **Vector API** | Expresses explicit SIMD operations (`jdk.incubator.vector`, JEP 508 in JDK 25) | Official requirement; remains an incubating module in JDK 25 (`--add-modules jdk.incubator.vector`) |
 | **FloatVector.SPECIES_256** | 256-bit vector shape representing **8 single-precision `float` lanes** per vector | Official requirement (hardware execution cycles depend on CPU microarchitecture and memory bandwidth, not a fixed 1-cycle guarantee) |
 | **LMAX Disruptor** | Lock-free Ring Buffer with preallocated event slots for low-latency tick ingestion | Official requirement (`PROJECT.pdf` Week 3 / Key Modules) |
 | **Generational ZGC** | Low-latency garbage collector for remaining on-heap JVM objects | Official requirement (in JDK 25, ZGC is exclusively generational via `-XX:+UseZGC`) |
@@ -138,6 +138,12 @@ flowchart LR
     Results -->|"Aggregate metrics"| CLI
 ```
 
+### Original Visual Reference (Not Authoritative)
+
+> **Visual Reference Only:** The image below (`assets/architecture/panamamatrix-architecture-reference.webp`, copied from the local `Docs/ARCHITECTURE/Architecture.webp`) is included strictly as an **original visual reference** and is **not** the authoritative architecture. Treat the corrected Mermaid diagram above as the technical source of truth.
+
+![Original PanamaMatrix architecture reference](assets/architecture/panamamatrix-architecture-reference.webp)
+
 ### Why the Three Calculation Paths Have Distinct Roles
 
 The three calculation paths inside the Financial Calculation Engine are **not** interchangeable drop-in clones—each serves a specific engineering purpose in the project:
@@ -149,11 +155,11 @@ The three calculation paths inside the Financial Calculation Engine are **not** 
 ### Separation Between Off-Heap Memory and Generational ZGC
 
 - **Generational ZGC** only scans and collects **on-heap JVM objects** (CLI handlers, report DTOs, scalar baseline arrays, and Disruptor event wrappers).
-- **Off-Heap `MemorySegment` allocations** live in native OS memory controlled strictly by **`Arena` scopes**. Closing the `Arena` deterministically returns memory to the OS; ZGC never scans, moves, or frees `Arena`-allocated off-heap segments.
+- **Off-Heap `MemorySegment` allocations** live in native OS memory controlled strictly by **`Arena` scopes**. Closing an `Arena` (`Arena.close()`) deterministically releases associated native allocations without waiting for garbage collection (OS-reported memory usage may not decrease immediately if the native allocator retains freed pages for reuse). ZGC never scans, moves, or frees `Arena`-allocated off-heap segments.
 
-### Comparison with Existing Reference Image (`Docs/ARCHITECTURE/Architecture.webp`)
+### Comparison with Existing Reference Image (`panamamatrix-architecture-reference.webp`)
 
-An initial architecture diagram exists locally at [Architecture.webp](Docs/ARCHITECTURE/Architecture.webp). It is kept for reference, **not** as the authoritative specification, because of three technical inaccuracies corrected in the Mermaid diagram above:
+An initial architecture diagram (`Docs/ARCHITECTURE/Architecture.webp` locally, copied to [panamamatrix-architecture-reference.webp](assets/architecture/panamamatrix-architecture-reference.webp)) is kept as an original visual reference, **not** as the authoritative specification, because of three technical inaccuracies corrected in the Mermaid diagram above:
 
 1. **Disruptor "Zero-Copy" label:** `Architecture.webp` labels the consumer step `Consume Batch (Zero-Copy)`. Standard LMAX Disruptor transfers preallocated Java event objects on the heap; writing those event fields into an off-heap `MemorySegment` involves copying field values into native memory rather than true zero-copy hardware DMA.
 2. **Uniform "Direct Native Read" arrow:** `Architecture.webp` shows all three calculation paths reading off-heap memory identically. In `PROJECT.pdf`, the Week 1 scalar baseline is a standard Java array implementation, the SIMD engine vectorizes loads (`FloatVector`), and the native C path invokes external C libraries via `Linker` and `SymbolLookup` downcall handles.
@@ -241,7 +247,7 @@ When the completed application runs from end to end, execution proceeds in the f
    - **Native C integration** via `Linker`/`SymbolLookup` downcalls passing off-heap pointers.
 6. **Calculate Option Prices and Greeks:** Computes Black-Scholes / Monte Carlo prices and the confirmed Greeks across the portfolio.
 7. **Collect Performance Measurements:** Records execution latency, throughput (derivatives/sec), off-heap allocation stats, and JVM/ZGC behavior (e.g., via timing hooks or JDK Flight Recorder).
-8. **Display Results Through the CLI:** Prints calculated sample/aggregate option prices, Greeks, accuracy deltas (SIMD/Native vs. Scalar), and a formatted latency/throughput report, then closes the `Arena` so off-heap RAM is released back to the OS.
+8. **Display Results Through the CLI:** Prints calculated sample/aggregate option prices, Greeks, accuracy deltas (SIMD/Native vs. Scalar), and a formatted latency/throughput report, then calls `Arena.close()` to deterministically release associated native allocations without waiting for GC (OS-reported memory usage may not decrease immediately).
 
 ### Runtime Flow vs. 4-Week Build Order
 
@@ -255,22 +261,23 @@ Do not confuse the **runtime execution order** above with the **4-week developme
 
 ## 8. Project Structure
 
-### Current Repository Structure (`main`)
-
-Verified from the current workspace:
+### Current Repository Structure
 
 ```text
 PanamaMatrix/
-├── .gitignore                                 # Excludes build artifacts, IDE files, and local Docs/
-├── README.md                                  # Root project documentation (this file)
-└── Docs/                                      # Local-only project documents (git-ignored, not pushed)
-    ├── PROJECT.pdf                            # Official Infotact Project Document (Vol. IV)
-    ├── Infotact_Solutions_Internship_Handbook.pdf  # Official SOP, GitHub rules & scoring guide
+├── .gitignore                                 # Excludes build artifacts, IDE files, and local Docs/ files
+├── README.md                                  # Root project documentation
+├── assets/
+│   └── architecture/
+│       └── panamamatrix-architecture-reference.webp  # Copied visual reference image (not authoritative)
+└── Docs/                                      # Local-only documents & diagrams (excluded from GitHub via .gitignore)
+    ├── PROJECT.pdf                            # Original project specification (maintained locally)
+    ├── Infotact_Solutions_Internship_Handbook.pdf  # Original internship handbook (maintained locally)
     └── ARCHITECTURE/
-        └── Architecture.webp                  # Initial reference diagram (superseded by Mermaid diagram)
+        └── Architecture.webp                  # Original local diagram (excluded from GitHub)
 ```
 
-> **Note:** There is currently **no** root `pom.xml`, Java source code, JUnit tests, or C source code merged into `main` yet.
+> **Note:** Application source code, JUnit tests, native C code, and the root `pom.xml` are currently **Planned** and have not been implemented yet.
 
 ### Proposed Target Project Structure (Not Yet Created)
 
@@ -294,7 +301,10 @@ PanamaMatrix/                                  # [PROPOSED]
 │   │       └── marketdata/                    # Module 4: Disruptor producer, event & consumer
 │   └── test/
 │       └── java/com/panamatrix/               # JUnit correctness, parity & Arena lifecycle tests
-└── Docs/                                      # Official project PDFs and architecture notes
+├── assets/
+│   └── architecture/
+│       └── panamamatrix-architecture-reference.webp  # Visual reference image (not authoritative)
+└── Docs/                                      # Local-only original project PDFs and notes (not pushed to GitHub)
 ```
 
 ---
@@ -305,32 +315,37 @@ PanamaMatrix/                                  # [PROPOSED]
 
 | Requirement | Project Target | Local Verification Status |
 |---|---|---|
-| **Java Development Kit** | **JDK 25** (required by `PROJECT.pdf`) | Local PATH currently has `OpenJDK 17.0.20.1`; JDK 25 must be installed/configured by contributors |
-| **Apache Maven** | **Maven 3.9+** (recommended for JDK 25 support) | `mvn -version` returned `Access is denied` in this environment; unverified |
-| **Native C Compiler** | **GCC / Clang** (Linux/macOS) or **MSVC (`cl.exe`) / MinGW-w64 / Clang** (Windows) | Not found on PATH (`gcc` and `clang` unavailable locally) |
+| **Java Development Kit (Compiler & Runtime)** | **JDK 25 LTS** (officially finalized and mandatory baseline for all four team members) | Observed `java 25.0.5.1 LTS` / `javac 25.0.5.1` on the current inspection machine; **every contributor must verify their own local Java installation** (`java -version` and `javac -version`) rather than assuming JDK 25 is already configured |
+| **Apache Maven** | **Maven 3.9+** (recommended for JDK 25 support) | Must be verified locally by each contributor (`mvn -version`) |
+| **Native C Compiler** | **GCC / Clang** (Linux/macOS) or **MSVC (`cl.exe`) / MinGW-w64 / Clang** (Windows) | Not found on PATH (`gcc` and `clang` unavailable in the earlier check); verify per machine |
 | **System RAM** | **8 GB+ recommended** (at least >2 GB free physical RAM for the 2 GB off-heap allocation exercise) | Requires runtime check per developer machine |
 | **CPU SIMD Support** | x86-64 with **AVX2** (or AVX-512) for native 256-bit `FloatVector.SPECIES_256` hardware lanes | Verify per machine; CPUs without 256-bit SIMD may fall back or emulate lanes |
 
-### Required JVM / Compiler Configuration
+### Required JDK 25 LTS Compiler & Runtime Configuration
 
-Because PanamaMatrix uses the incubating Vector API and restricted native FFM downcalls, the final build and runtime configuration will require:
+**JDK 25 LTS** is the officially finalized and mandatory Java compiler and runtime baseline for all four team members. Do not assume JDK 25 is already configured—each contributor must verify both `java -version` and `javac -version` on their machine.
 
-- **Vector API Incubator Module:** `--add-modules jdk.incubator.vector` (at both compile time and runtime).
+Because the **Vector API** (`jdk.incubator.vector`, JEP 508) remains an **incubating module in JDK 25** and FFM downcalls use restricted native access, compilation and execution require:
+
+- **Vector API Incubator Module:** `--add-modules jdk.incubator.vector` (required at both compile time and runtime because `jdk.incubator.vector` remains an incubating module in JDK 25).
 - **Native Access Permission:** `--enable-native-access=ALL-UNNAMED` (or the named application module if modularized) to allow `Linker` downcalls without restricted-method warnings or errors.
 - **Generational ZGC (JDK 25):** `-XX:+UseZGC` (in JDK 25, ZGC is exclusively generational; `-XX:+ZGenerational` was removed in JDK 24 and is no longer used).
 
-> **Setup Status:** **Pending.** Neither a root `pom.xml` nor a compiled CLI exists in `main` yet.
+> **Setup Status:** **Planned.** Neither a root `pom.xml` nor a compiled CLI exists in the repository yet.
 
 ---
 
 ## 10. Build and Execution
 
-> **Verification Notice:** None of the build, test, CLI, or benchmark commands below could be executed in the current repository because `main` does not yet contain a root `pom.xml`, Java source files, or native C code, and JDK 25 / Maven / C compilers were not active on PATH during inspection. Mark these commands as **Planned / Unverified** until code is merged and tested.
+> **Verification Notice:** None of the build, test, CLI, or benchmark commands below can be executed yet because the repository does not contain a root `pom.xml`, Java source files, or native C code. Mark these commands as **Planned / Unverified** until application code is implemented and tested.
 
 ### 1. Check Toolchain Versions (Run Locally)
 
+Every contributor must run these checks locally to confirm JDK 25 LTS is active for both the Java runtime and compiler:
+
 ```powershell
 java -version
+javac -version
 mvn -version
 ```
 
@@ -397,7 +412,7 @@ Aligned with `PROJECT.pdf` (pp. 3–4) and `Infotact_Solutions_Internship_Handbo
 |---|---|---|---|---|
 | **Week 1** | 5th – 11th | **Off-Heap Allocation:** Allocate a ~2 GB contiguous `MemorySegment` outside the JVM heap; write and verify `float` data safely. | **Algorithm Baseline:** Implement a standard scalar Java array Monte Carlo pricing simulation for baseline timing. | `Planned` |
 | **Week 2** | 12th – 18th | **Vectorization:** Rewrite core mathematical loops using the Vector API (`FloatVector`) for parallel element-wise operations. | **C-Library Binding:** Use `Linker` and `SymbolLookup` to invoke a native C math library directly from Java using off-heap pointers. | `Planned` |
-| **Mid-Project Review** | 20th – 27th | **SIMD Audit:** Benchmark Vector API vs. scalar baseline (target: 4x–8x mathematical speedup). | **Memory Leak Check:** Prove that closing the `Arena` scope releases off-heap memory back to the OS immediately without GC. | `Planned` |
+| **Mid-Project Review** | 20th – 27th | **SIMD Audit:** Benchmark Vector API vs. scalar baseline (target: 4x–8x mathematical speedup). | **Memory Leak Check:** Prove that `Arena.close()` deterministically releases associated off-heap native allocations without waiting for GC (note: OS-reported memory usage may not decrease immediately). | `Planned` |
 | **Week 3** | 19th – 25th | **Data Ingestion:** Build the Disruptor market-data pipeline; write mock stock ticks into off-heap `MemorySegment` buffers. | **Financial Formulas:** Implement Greeks calculations (`Delta`, `Vega`, `Theta`; `Gamma` pending confirmation) using the vectorized math engine. | `Planned` |
 | **Week 4** | 26th – 4th (next month) | **Generational ZGC:** Configure Generational ZGC for remaining on-heap objects and verify sub-millisecond pause targets. | **Refine & Polish:** Build a CLI to trigger runs and output a formatted latency/throughput report. | `Planned` |
 | **Final Review** | 5th – 10th (next month) | Final review & viva of off-heap memory, SIMD execution, and ZGC profiling. | Final demonstration of integrated pricing engine and benchmark report. | `Planned` |
@@ -458,7 +473,7 @@ git push -u origin <your-branch-name>
 
 ### Mandatory Internship Handbook Rules (Commit Days, Reviews & Grading)
 
-Per [Infotact_Solutions_Internship_Handbook.pdf](Docs/Infotact_Solutions_Internship_Handbook.pdf):
+Per `Infotact_Solutions_Internship_Handbook.pdf` (maintained locally and not included in this repository):
 
 - **Mid Review Commit Requirement (Individual):** In the **14 days** before the Mid Review (held **20th–27th**), each active member must have valid commits on at least **10 different days** on their own branch.
 - **Final Review Commit Requirement (Individual):** In the **20 days** before the Final Review (held **5th–10th** of the next month), each active member must have valid commits on **all 20 days (every single day, no gaps)** on their own branch.
@@ -487,7 +502,7 @@ Per [Infotact_Solutions_Internship_Handbook.pdf](Docs/Infotact_Solutions_Interns
 
 To verify correctness and performance targets, the project should implement automated checks and repeatable validation runs across ten areas:
 
-1. **Off-Heap Memory Allocation & Lifecycle:** Verify ~2 GB `MemorySegment` allocation, 64-byte alignment, read/write bounds integrity, and immediate OS memory release upon `Arena.close()` using `jcmd <PID> VM.native_memory` and OS Task Manager / `ps`.
+1. **Off-Heap Memory Allocation & Lifecycle:** Verify ~2 GB `MemorySegment` allocation, 64-byte alignment, read/write bounds integrity, and deterministic release of native allocations upon `Arena.close()` without waiting for GC (using `Arena` scope / segment checks and `jcmd <PID> VM.native_memory`, while recognizing that OS-reported memory usage in Task Manager / `ps` may not decrease immediately).
 2. **Black-Scholes Correctness:** Unit test call/put prices in JUnit against known analytical textbook/reference values and edge cases ($T \to 0$, deep in/out-of-the-money).
 3. **Monte Carlo Results:** Validate convergence behavior against Black-Scholes European prices as path counts increase (using deterministic seeds in unit tests).
 4. **Financial Greeks:** Validate `Delta`, `Vega`, `Theta` (and `Gamma` if confirmed) using analytical formulas and finite-difference bump-and-reprice cross-checks.
@@ -504,8 +519,8 @@ To verify correctness and performance targets, the project should implement auto
 
 | # | Area | Risk / Unresolved Question | Status |
 |---|---|---|---|
-| 1 | **JDK Standardization** | Local/team environments may have older JDKs installed (e.g., JDK 17 observed locally), while `PROJECT.pdf` targets **JDK 25**. | **Pending team standardization** |
-| 2 | **Vector API Incubator Flags** | `jdk.incubator.vector` requires explicit `--add-modules jdk.incubator.vector` in Maven compiler, test runner, IDE, and `java` runtime commands. | **Pending root `pom.xml` setup** |
+| 1 | **JDK 25 LTS Local Verification** | **JDK 25 LTS is finalized and mandatory for all four team members**, but contributors may have older JDKs on `PATH` unless checked locally. | **Finalized (JDK 25 mandatory) — verify each contributor's `java -version` and `javac -version`** |
+| 2 | **Vector API Incubator Flags** | Because the Vector API remains an incubating module in JDK 25, `jdk.incubator.vector` requires explicit `--add-modules jdk.incubator.vector` in Maven compiler, test runner, IDE, and `java` runtime commands (alongside `--enable-native-access=ALL-UNNAMED` and `-XX:+UseZGC`). | **Flags finalized — pending root `pom.xml` setup** |
 | 3 | **Native C Toolchain on Windows** | Windows contributors need a compatible C compiler (MSVC, MinGW-w64, or Clang) and matching ABI (x64) to compile `.dll` libraries for FFM. | **Pending team setup guide** |
 | 4 | **CPU SIMD Hardware Support** | Older or virtualized CPUs without AVX2/AVX-512 may not achieve 4x–8x speedup with `FloatVector.SPECIES_256`. | **Hardware risk — needs per-machine check** |
 | 5 | **Physical RAM for 2 GB Exercise** | Committing 2 GB off-heap alongside JVM heap and IDE processes can cause swapping or OOM on 8 GB machines. | **Environment risk — document min free RAM** |
@@ -513,19 +528,19 @@ To verify correctness and performance targets, the project should implement auto
 | 7 | **Exact Greeks Scope** | `PROJECT.pdf` mentions `Delta, Gamma` on p. 3 and `Delta, Vega, Theta` on p. 4. | **Pending mentor confirmation** |
 | 8 | **Native Library Choice** | Decide between writing a small custom C math library vs. bundling/installing OpenBLAS or another external BLAS library across Windows/Linux/macOS. | **Pending team/mentor decision** |
 | 9 | **Disruptor Event Design** | Finalize event struct fields, Ring Buffer size (power of 2), wait strategy (`YieldingWaitStrategy` vs. `BusySpinWaitStrategy` vs. `SleepingWaitStrategy`), and batch-write layout into `MemorySegment`. | **Pending Week 3 design** |
-| 10 | **Local `Docs/` Exclusion** | Project PDFs in `Docs/` are excluded via `.gitignore` and kept local rather than pushed to GitHub. | **Configured locally** |
+| 10 | **Local `Docs/` Exclusion** | Original PDFs (`/Docs/PROJECT.pdf`, `/Docs/Infotact_Solutions_Internship_Handbook.pdf`) and `/Docs/ARCHITECTURE/` are excluded via `.gitignore` and kept local rather than pushed to GitHub. | **Configured in `.gitignore`** |
 
 ---
 
 ## 17. Documentation and References
 
-### Repository Documents
+### Project Documents & Visual References
 
-> **Note:** The `Docs/` directory is kept local-only and excluded via `.gitignore` (not pushed to GitHub). Relative links below resolve only in local workspaces that contain `Docs/`.
+> **Note:** The original project documents (`PROJECT.pdf` and `Infotact_Solutions_Internship_Handbook.pdf`, along with the original `Docs/ARCHITECTURE/Architecture.webp`) are maintained locally and are **not** included in the GitHub repository.
 
-- [PROJECT.pdf](Docs/PROJECT.pdf) — Official Infotact Solutions project specification (*Advanced Java Engineering, Vol. IV*).
-- [Infotact_Solutions_Internship_Handbook.pdf](Docs/Infotact_Solutions_Internship_Handbook.pdf) — Official internship SOP (v1.1), review calendar, commit rules, and evaluation rubric.
-- [Architecture.webp](Docs/ARCHITECTURE/Architecture.webp) — Initial architecture image (refer to [Section 4](#4-system-architecture) for corrected Mermaid architecture and comparison notes).
+- **Original Project Specification (`PROJECT.pdf`, local-only):** Official Infotact Solutions project specification (*Advanced Java Engineering, Vol. IV*) — maintained locally, excluded from GitHub.
+- **Original Internship Handbook (`Infotact_Solutions_Internship_Handbook.pdf`, local-only):** Official internship SOP (v1.1), review calendar, commit rules, and evaluation rubric — maintained locally, excluded from GitHub.
+- [panamamatrix-architecture-reference.webp](assets/architecture/panamamatrix-architecture-reference.webp) — Copied original architecture visual reference (not authoritative; refer to [Section 4](#4-system-architecture) for the corrected Mermaid architecture and technical comparison notes).
 
 ### Verified External Official References
 
@@ -547,15 +562,17 @@ To verify correctness and performance targets, the project should implement auto
 
 Status convention: `Planned` → `In Progress` → `Implemented` → `Tested`
 
-| Component / Deliverable | Status (`main`) | Notes |
+| Component / Deliverable | Status | Notes |
 |---|---|---|
-| Root `README.md` & `.gitignore` | `Implemented` | Project documentation and local `Docs/` exclusion configured |
-| Root Maven configuration (`pom.xml`) | `Planned` | Not yet present on `main` |
-| Module 1: Foreign Memory Manager (2 GB Off-Heap) | `Planned` | Not yet merged into `main` |
-| Scalar Monte Carlo & Black-Scholes Baseline | `Planned` | Not yet present in repository |
-| Module 2: SIMD Math Engine (`FloatVector.SPECIES_256`) | `Planned` | Not yet present in repository |
-| Module 3: Native C Library & FFM Bindings | `Planned` | Not yet present in repository |
-| Module 4: Disruptor Market-Data Pipeline | `Planned` | Not yet present in repository |
+| Root `README.md` (Documentation) | `Implemented` | Project documentation, JDK 25 LTS baseline, architecture, workflow, and verification plan |
+| `.gitignore` (Exclusion Rules) | `Implemented` | Excludes build artifacts, IDE files, `/Docs/PROJECT.pdf`, `/Docs/Infotact_Solutions_Internship_Handbook.pdf`, and `/Docs/ARCHITECTURE/` |
+| `assets/architecture/panamamatrix-architecture-reference.webp` | `Implemented` | Copied visual reference image (not authoritative; Mermaid diagram in Section 4 is authoritative) |
+| Root Maven configuration (`pom.xml`) | `Planned` | Not yet created in the repository |
+| Module 1: Foreign Memory Manager (2 GB Off-Heap) | `Planned` | Application implementation not yet started |
+| Scalar Monte Carlo & Black-Scholes Baseline | `Planned` | Application implementation not yet started |
+| Module 2: SIMD Math Engine (`FloatVector.SPECIES_256`) | `Planned` | Application implementation not yet started |
+| Module 3: Native C Library & FFM Bindings | `Planned` | Application implementation not yet started |
+| Module 4: Disruptor Market-Data Pipeline | `Planned` | Application implementation not yet started |
 | Financial Greeks (`Delta`, `Gamma`, `Vega`, `Theta`) | `Planned` | Final Greeks scope pending confirmation |
 | Generational ZGC Tuning & JFR Profiling | `Planned` | Not yet configured or profiled |
-| CLI & Latency/Throughput Report | `Planned` | Not yet present in repository |
+| CLI & Latency/Throughput Report | `Planned` | Application implementation not yet started |

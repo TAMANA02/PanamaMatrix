@@ -1,5 +1,8 @@
 ### Local Project Documents (do not push to GitHub) ###
-Docs/
+# Keep original internship PDFs local
+/Docs/PROJECT.pdf
+/Docs/Infotact_Solutions_Internship_Handbook.pdf
+/Docs/ARCHITECTURE/
 
 ### Maven & Java ###
 target/

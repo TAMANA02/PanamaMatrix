@@ -1,0 +1,169 @@
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+
+import Exceptions.BufferFullException;
+import Exceptions.InvalidMarketDataException;
+
+
+public class OffHeapTickStorage
+        extends OffHeapMemoryAllocation
+        implements TickStorage {
+
+    private static final long TICK_SIZE = 40;
+    private static final long MAX_TICKS = 1_000_000;
+
+    private Arena arena;
+    private MemorySegment memorySegment;
+    private long tickCount = 0;
+
+    @Override
+    public void insertTick(
+            long timestamp,
+            double bid,
+            double ask,
+            long bidQty,
+            long askQty) {
+
+        // Validate market data before writing.
+        validateMarketData(
+                bid, ask, bidQty, askQty);
+
+        MemorySegment memory =getMemorySegment();
+
+        long offset;
+
+        try {
+            offset = Math.multiplyExact(
+                    tickCount, TICK_SIZE);
+        } catch (ArithmeticException e) {
+            throw new BufferFullException(
+                    "Tick memory offset overflow.");
+        }
+
+        if (offset > memory.byteSize() - TICK_SIZE) {
+            throw new BufferFullException(
+                    "Off-heap tick buffer is full.");
+        }
+
+        try {
+            memory.set(
+                    ValueLayout.JAVA_LONG,
+                    offset,
+                    timestamp);
+
+            memory.set(
+                    ValueLayout.JAVA_DOUBLE,
+                    offset + 8,
+                    bid);
+
+            memory.set(
+                    ValueLayout.JAVA_DOUBLE,
+                    offset + 16,
+                    ask);
+
+            memory.set(
+                    ValueLayout.JAVA_LONG,
+                    offset + 24,
+                    bidQty);
+
+            memory.set(
+                    ValueLayout.JAVA_LONG,
+                    offset + 32,
+                    askQty);
+
+            tickCount++;
+
+        } catch (RuntimeException e) {
+
+            throw new IllegalStateException(
+                    "Failed to insert market tick at index "
+                            + tickCount,
+                    e);
+        }
+    }
+
+    private void validateMarketData(
+            double bid,
+            double ask,
+            long bidQty,
+            long askQty) {
+
+        if (!Double.isFinite(bid) ||
+                !Double.isFinite(ask)) {
+
+            throw new InvalidMarketDataException(
+                    "Bid and ask prices must be finite.");
+        }
+
+        if (bid <= 0 || ask <= 0 || ask < bid) {
+            throw new InvalidMarketDataException(
+                    "Invalid bid/ask prices.");
+        }
+
+        if (bidQty < 0 || askQty < 0) {
+            throw new InvalidMarketDataException(
+                    "Market quantities cannot be negative.");
+        }
+    }
+
+    @Override
+    public void readTick(long index) {
+
+        if (index < 0 || index >= tickCount) {
+            throw new IndexOutOfBoundsException(
+                    "Invalid tick index: " + index);
+        }
+
+        MemorySegment memory = getMemorySegment();
+
+        long offset = Math.multiplyExact(
+                index, TICK_SIZE);
+
+        try {
+            long timestamp = memory.get(
+                    ValueLayout.JAVA_LONG, offset);
+
+            double bid = memory.get(
+                    ValueLayout.JAVA_DOUBLE, offset + 8);
+
+            double ask = memory.get(
+                    ValueLayout.JAVA_DOUBLE, offset + 16);
+
+            long bidQty = memory.get(
+                    ValueLayout.JAVA_LONG, offset + 24);
+
+            long askQty = memory.get(
+                    ValueLayout.JAVA_LONG, offset + 32);
+
+            System.out.println("\nTick: " + index);
+            System.out.println("Timestamp: " + timestamp);
+            System.out.println("Bid: " + bid);
+            System.out.println("Ask: " + ask);
+            System.out.println("Bid Quantity: " + bidQty);
+            System.out.println("Ask Quantity: " + askQty);
+
+        } catch (RuntimeException e) {
+            throw new IllegalStateException(
+                    "Failed to read market tick: " + index, e);
+        }
+    }
+
+    @Override
+    public long getTickCount() {
+        return tickCount;
+    }
+
+    @Override
+    public void allocateMemory() {
+        // TODO Auto-generated method stub
+        throw new UnsupportedOperationException("Unimplemented method 'allocateMemory'");
+    }
+
+    @Override
+    public void close() {
+        // TODO Auto-generated method stub
+        throw new UnsupportedOperationException("Unimplemented method 'close'");
+    }
+}

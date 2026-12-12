@@ -9,6 +9,7 @@ public interface TickStorage extends AutoCloseable {
     );
     void readTick(long timestamp);
     long getTickCount();
+    void displayAllTicks();
     @Override
     void close();
 }

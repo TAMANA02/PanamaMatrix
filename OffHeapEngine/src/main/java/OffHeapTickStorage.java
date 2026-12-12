@@ -2,11 +2,9 @@
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
-
 import Exception.BufferFullException;
 import Exception.InvalidMarketDataException;
-
-
+import java.util.Locale;
 public class OffHeapTickStorage
         extends OffHeapMemoryAllocation
         implements TickStorage {
@@ -29,6 +27,9 @@ public class OffHeapTickStorage
         // Validate market data before writing.
         validateMarketData(
                 bid, ask, bidQty, askQty);
+        if(tickCount>=MAX_TICKS) {
+            throw new BufferFullException("Maximum tick capacity reached");
+        }
 
         MemorySegment memory =getMemorySegment();
 
@@ -48,31 +49,13 @@ public class OffHeapTickStorage
         }
 
         try {
-            memory.set(
-                    ValueLayout.JAVA_LONG,
-                    offset,
-                    timestamp);
+            memory.set(ValueLayout.JAVA_LONG, offset, timestamp);
+            memory.set(ValueLayout.JAVA_DOUBLE, offset + 8, bid);
+            memory.set(ValueLayout.JAVA_DOUBLE, offset + 16, ask);
+            memory.set(ValueLayout.JAVA_LONG, offset + 24, bidQty);
+            memory.set(ValueLayout.JAVA_LONG, offset + 32, askQty);
 
-            memory.set(
-                    ValueLayout.JAVA_DOUBLE,
-                    offset + 8,
-                    bid);
-
-            memory.set(
-                    ValueLayout.JAVA_DOUBLE,
-                    offset + 16,
-                    ask);
-
-            memory.set(
-                    ValueLayout.JAVA_LONG,
-                    offset + 24,
-                    bidQty);
-
-            memory.set(
-                    ValueLayout.JAVA_LONG,
-                    offset + 32,
-                    askQty);
-
+            // Increment only after the complete record is written.
             tickCount++;
 
         } catch (RuntimeException e) {
@@ -148,6 +131,75 @@ public class OffHeapTickStorage
             throw new IllegalStateException(
                     "Failed to read market tick: " + index, e);
         }
+    }
+
+    @Override
+    public void displayAllTicks() {
+
+        MemorySegment memory = getMemorySegment();
+
+        System.out.println();
+        System.out.println("=============== OFF-HEAP TICK DATA ===============");
+
+        System.out.printf(
+                Locale.US,
+                "%-5s %-16s %-12s %-12s %-12s %-12s%n",
+                "Index",
+                "Timestamp",
+                "Bid",
+                "Ask",
+                "Bid Qty",
+                "Ask Qty"
+        );
+
+        System.out.println(
+                "---------------------------------------------------------------"
+        );
+
+        for (long index = 0; index < tickCount; index++) {
+
+            long offset = Math.multiplyExact(index, TICK_SIZE);
+
+            try {
+                long timestamp = memory.get(
+                        ValueLayout.JAVA_LONG, offset);
+
+                double bid = memory.get(
+                        ValueLayout.JAVA_DOUBLE, offset + 8);
+
+                double ask = memory.get(
+                        ValueLayout.JAVA_DOUBLE, offset + 16);
+
+                long bidQty = memory.get(
+                        ValueLayout.JAVA_LONG, offset + 24);
+
+                long askQty = memory.get(
+                        ValueLayout.JAVA_LONG, offset + 32);
+
+                System.out.printf(
+                        Locale.US,
+                        "%-5d %-16d %-12.2f %-12.2f %-12d %-12d%n",
+                        index,
+                        timestamp,
+                        bid,
+                        ask,
+                        bidQty,
+                        askQty
+                );
+
+            } catch (RuntimeException e) {
+                throw new IllegalStateException(
+                        "Failed to display tick at index " + index,
+                        e
+                );
+            }
+        }
+
+        System.out.println(
+                "---------------------------------------------------------------"
+        );
+
+        System.out.println("Total ticks displayed: " + tickCount);
     }
 
     @Override

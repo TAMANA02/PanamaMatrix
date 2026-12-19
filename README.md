@@ -141,8 +141,6 @@ flowchart LR
 
 ### Original Visual Reference (Not Authoritative)
 
-> **Visual Reference Only:** The image below (`assets/architecture/panamamatrix-architecture-reference.webp`, copied from the local `Docs/ARCHITECTURE/Architecture.webp`) is included strictly as an **original visual reference** and is **not** the authoritative architecture. Treat the corrected Mermaid diagram above as the technical source of truth.
-
 ![Original PanamaMatrix architecture reference](assets/architecture/panamamatrix-architecture-reference.webp)
 
 ### Why the Three Calculation Paths Have Distinct Roles
@@ -280,7 +278,7 @@ PanamaMatrix/
 
 > **Note:** Application source code, JUnit tests, native C code, and the root `pom.xml` are currently **Planned** and have not been implemented yet.
 
-### Proposed Target Project Structure (Not Yet Created)
+
 
 Once the team approves the shared repository layout, a standard Maven + native C structure is proposed:
 
@@ -306,6 +304,7 @@ PanamaMatrix/                                  # [PROPOSED]
 │   └── architecture/
 │       └── panamamatrix-architecture-reference.webp  # Visual reference image (not authoritative)
 └── Docs/                                      # Local-only original project PDFs and notes (not pushed to GitHub)
+
 ```
 
 ---

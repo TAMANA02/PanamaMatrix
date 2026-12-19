@@ -1,3 +1,4 @@
+import memory.MemorySizeSelector;
 
 public class MemorySizeSelectorTest {
 

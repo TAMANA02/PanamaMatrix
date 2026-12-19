@@ -25,6 +25,7 @@ Primary objectives:
 | `NativeLibrary` | Java 25 | Loads the Windows DLL via `SymbolLookup.libraryLookup(...)`, owns a dedicated lookup `Arena`, resolves required symbols, and implements `AutoCloseable`. |
 | `NativeBindings` | Java 25 | Obtains `Linker.nativeLinker()`, defines the exact `FunctionDescriptor`, builds the downcall `MethodHandle`, and performs `invokeExact(...)`. |
 | `NativeMathService` | Java 25 | Exposes the clean synchronous Java API, validates segment liveness/nativeness/sizes/writability/non-overlap, invokes bindings, and maps status codes to exceptions. |
+| `NativeIntegrationRuntimeTest` | Java 25 (Test) | Standalone zero-dependency FFM runtime test harness verifying 1 positive end-to-end calculation and 13 negative validation/lifecycle cases against the compiled DLL. |
 
 ---
 
@@ -99,12 +100,16 @@ NativeCIntegration/
 │       └── panama_native.c                    # Native market metric implementation
 │
 └── src/
-    └── main/
+    ├── main/
+    │   └── java/
+    │       └── nativeintegration/
+    │           ├── NativeLibrary.java                 # DLL loader & dedicated library Arena
+    │           ├── NativeBindings.java                # FFM Linker, FunctionDescriptor, MethodHandle
+    │           └── NativeMathService.java             # Validated Java service & status mapper
+    └── test/
         └── java/
             └── nativeintegration/
-                ├── NativeLibrary.java         # DLL loader & dedicated library Arena
-                ├── NativeBindings.java        # FFM Linker, FunctionDescriptor, MethodHandle
-                └── NativeMathService.java     # Validated Java service & status mapper
+                └── NativeIntegrationRuntimeTest.java  # Permanent standalone FFM runtime test harness
 ```
 
 ---
@@ -202,58 +207,68 @@ Because `MethodHandle.invokeExact(...)` enforces exact static call-site types, t
 
 ## 10. DLL Compilation Instructions Using MSVC
 
-Open **x64 Native Tools Command Prompt for VS 2022** (or initialize MSVC x64 via `vcvars64.bat`) and compile into an external/temporary build directory so generated binaries do not pollute the Git repository:
+Open **x64 Native Tools Command Prompt for VS 2022** (or initialize MSVC x64 via `vcvars64.bat`) and compile into a temporary directory outside the repository (`%TEMP%\panama_m3_permanent_tests`) so generated binaries never enter Git:
 
 ```bat
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-mkdir "%TEMP%\panama-build\native"
+mkdir "%TEMP%\panama_m3_permanent_tests\native"
 
 cl /nologo /W4 /WX /O2 /LD ^
   /I"C:\Development Projects\PanamaMatrix\NativeCIntegration\native\include" ^
   "C:\Development Projects\PanamaMatrix\NativeCIntegration\native\src\panama_native.c" ^
-  /Fo"%TEMP%\panama-build\native\panama_native.obj" ^
-  /Fe"%TEMP%\panama-build\native\panama_native.dll" ^
-  /link /IMPLIB:"%TEMP%\panama-build\native\panama_native.lib"
+  /Fo"%TEMP%\panama_m3_permanent_tests\native\panama_native.obj" ^
+  /Fe"%TEMP%\panama_m3_permanent_tests\native\panama_native.dll" ^
+  /link /IMPLIB:"%TEMP%\panama_m3_permanent_tests\native\panama_native.lib"
 ```
 
-Verify the exported DLL symbol with `DUMPBIN`:
+Verify the exported DLL symbol and x64 machine header with `DUMPBIN`:
 
 ```bat
-dumpbin /EXPORTS "%TEMP%\panama-build\native\panama_native.dll"
+dumpbin /HEADERS "%TEMP%\panama_m3_permanent_tests\native\panama_native.dll" | findstr /C:"machine"
+dumpbin /EXPORTS "%TEMP%\panama_m3_permanent_tests\native\panama_native.dll"
 ```
 
-Expected export: `pm_calculate_market_metrics` (ordinal `1`, unmangled C name).
+Expected header: `8664 machine (x64)`. Expected export: `pm_calculate_market_metrics` (ordinal `1`, unmangled C name).
 
 ---
 
 ## 11. Java Compilation and Execution Instructions
 
-### Compile with JDK 25
+### Compile Production and Test Classes with JDK 25
 
-Compile the Module 3 classes into a temporary output directory:
+Compile all three Module 3 production classes together with the permanent runtime test harness into a temporary output directory outside the repository:
 
 ```powershell
-$out = Join-Path $env:TEMP "panama-build\classes"
+$out = Join-Path $env:TEMP "panama_m3_permanent_tests\classes"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 javac -d $out `
   "NativeCIntegration\src\main\java\nativeintegration\NativeLibrary.java" `
   "NativeCIntegration\src\main\java\nativeintegration\NativeBindings.java" `
-  "NativeCIntegration\src\main\java\nativeintegration\NativeMathService.java"
+  "NativeCIntegration\src\main\java\nativeintegration\NativeMathService.java" `
+  "NativeCIntegration\src\test\java\nativeintegration\NativeIntegrationRuntimeTest.java"
 ```
 
-To inspect restricted FFM warnings explicitly:
+To inspect restricted FFM notices and lint diagnostics explicitly:
 
 ```powershell
-javac -Xlint:all -d $out ...
+javac -Xlint:all -d $out `
+  "NativeCIntegration\src\main\java\nativeintegration\NativeLibrary.java" `
+  "NativeCIntegration\src\main\java\nativeintegration\NativeBindings.java" `
+  "NativeCIntegration\src\main\java\nativeintegration\NativeMathService.java" `
+  "NativeCIntegration\src\test\java\nativeintegration\NativeIntegrationRuntimeTest.java"
 ```
 
-### Runtime Execution Requirements (for Future Driver / Tests)
+### Execute the Permanent Runtime Test Suite
 
-Module 3 currently provides library/service classes (no `main` entry point yet). When running any future driver or test against the compiled classes and DLL, launch Java 25 with native access enabled:
+Pass `--enable-native-access=ALL-UNNAMED` and provide the **absolute** path to the compiled `panama_native.dll` as the single command-line argument:
 
 ```powershell
-java --enable-native-access=ALL-UNNAMED -cp $out <YourDriverOrTestMain>
+$out = Join-Path $env:TEMP "panama_m3_permanent_tests\classes"
+$dll = Join-Path $env:TEMP "panama_m3_permanent_tests\native\panama_native.dll"
+
+java --enable-native-access=ALL-UNNAMED -cp $out `
+  nativeintegration.NativeIntegrationRuntimeTest $dll
 ```
 
 ---
@@ -264,7 +279,7 @@ java --enable-native-access=ALL-UNNAMED -cp $out <YourDriverOrTestMain>
 
 1. **Explicit `Path` (recommended for local builds and tests):**
    ```java
-   Path dllPath = Path.of(System.getenv("TEMP"), "panama-build", "native", "panama_native.dll");
+   Path dllPath = Path.of(System.getenv("TEMP"), "panama_m3_permanent_tests", "native", "panama_native.dll");
    try (NativeLibrary library = new NativeLibrary(dllPath)) {
        NativeBindings bindings = new NativeBindings(library);
        NativeMathService mathService = new NativeMathService(bindings);
@@ -350,19 +365,112 @@ Every call to `NativeMathService.calculateMarketMetrics(...)` enforces:
 
 ---
 
-## 17. Testing Strategy
+## 17. Permanent Runtime Test Harness & Testing Strategy
 
-> **Repository Status Note:** No permanent automated test suite or reproducible test driver is included in the repository yet. The runtime results recorded in Section 19 come from a manually executed temporary verification run whose test driver and compiled DLL have been removed.
+### Permanent Test Class & Location
+- **Class:** `nativeintegration.NativeIntegrationRuntimeTest`
+- **Source File:** [NativeIntegrationRuntimeTest.java](src/test/java/nativeintegration/NativeIntegrationRuntimeTest.java)
 
-### Planned Permanent Test Suite (Not Yet Added to Repository)
-1. **C Unit / Boundary Tests:**
-   - Valid batch calculation (`spread = ask - bid`, `mid = bid + spread / 2.0f`), including zero-spread (`ask == bid`) cases.
-   - `NULL` pointers (`-1`), `element_count <= 0` (`-2`), `NaN`/`Inf` (`-3`), `bid <= 0` / `ask <= 0` / `ask < bid` (`-4`), overlapping pointers (`-5`).
-   - Atomicity check: verify output buffers remain unmodified if an invalid observation appears near the end of a batch.
-2. **Java FFM Integration Tests:**
-   - Valid end-to-end DLL loading, binding, calculation, and cleanup via `try-with-resources`.
-   - Rejection of heap segments (`MemorySegment.ofArray(...)`), closed arenas, undersized slices, read-only output slices (`asReadOnly()`), and overlapping slices within a single parent `MemorySegment`.
-   - Confirmation that closing `NativeLibrary` does not affect the caller's data `Arena`.
+### Why a Standalone Java Test Runner Is Used
+`NativeCIntegration` intentionally has no Maven/Gradle build configuration or third-party test framework dependencies (such as JUnit). Implementing `NativeIntegrationRuntimeTest` as a standalone `public static void main(String[] args)` test driver using only standard Java 25 APIs (`java.lang.foreign.*`, `java.nio.file.*`) keeps the test suite permanently repeatable across future C or Java changes without introducing external dependencies, build plugins, or permanent build scripts.
+
+### Required Environment
+- **OS:** Windows 11 x64 (64-bit)
+- **Java:** Oracle JDK 25.0.5.1 LTS (`amd64`)
+- **C Compiler:** MSVC 19.44.35221 (x64) via Visual Studio 2022 BuildTools (`vcvars64.bat`)
+- **Windows SDK:** `10.0.26100.0`
+
+### Temporary Build-Artifact Locations
+All build and runtime test outputs are generated outside the Git repository under `%TEMP%\panama_m3_permanent_tests`:
+- `%TEMP%\panama_m3_permanent_tests\native\` — compiled `panama_native.dll`, `panama_native.obj`, `panama_native.lib`, `panama_native.exp`.
+- `%TEMP%\panama_m3_permanent_tests\classes\` — compiled `.class` files for `NativeLibrary`, `NativeBindings`, `NativeMathService`, and `NativeIntegrationRuntimeTest` (including inner helper classes).
+
+Remove `%TEMP%\panama_m3_permanent_tests` after verification so no temporary binaries remain on disk, and never place `.dll` or `.class` artifacts inside the repository.
+
+### Build, Compile, and Run Commands
+1. **Build the native DLL (MSVC x64):**
+   ```bat
+   call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+   mkdir "%TEMP%\panama_m3_permanent_tests\native"
+   cl /nologo /W4 /WX /O2 /LD ^
+     /I"C:\Development Projects\PanamaMatrix\NativeCIntegration\native\include" ^
+     "C:\Development Projects\PanamaMatrix\NativeCIntegration\native\src\panama_native.c" ^
+     /Fo"%TEMP%\panama_m3_permanent_tests\native\panama_native.obj" ^
+     /Fe"%TEMP%\panama_m3_permanent_tests\native\panama_native.dll" ^
+     /link /IMPLIB:"%TEMP%\panama_m3_permanent_tests\native\panama_native.lib"
+   ```
+2. **Compile production and test classes (`javac`):**
+   ```powershell
+   $out = Join-Path $env:TEMP "panama_m3_permanent_tests\classes"
+   New-Item -ItemType Directory -Force -Path $out | Out-Null
+   javac -d $out `
+     "NativeCIntegration\src\main\java\nativeintegration\NativeLibrary.java" `
+     "NativeCIntegration\src\main\java\nativeintegration\NativeBindings.java" `
+     "NativeCIntegration\src\main\java\nativeintegration\NativeMathService.java" `
+     "NativeCIntegration\src\test\java\nativeintegration\NativeIntegrationRuntimeTest.java"
+   ```
+3. **Run the runtime test suite (`java`):**
+   ```powershell
+   $out = Join-Path $env:TEMP "panama_m3_permanent_tests\classes"
+   $dll = Join-Path $env:TEMP "panama_m3_permanent_tests\native\panama_native.dll"
+   java --enable-native-access=ALL-UNNAMED -cp $out nativeintegration.NativeIntegrationRuntimeTest $dll
+   ```
+
+### Included Test Scenarios (14 Total: 1 Positive + 13 Negative)
+
+#### Positive End-to-End Test (1)
+- **Positive: End-to-end native market metrics calculation**
+  - Loads `panama_native.dll` via `NativeLibrary`, creates `NativeBindings` and `NativeMathService`, and invokes `calculateMarketMetrics` over native off-heap buffers.
+  - **Bid inputs:** `[100.0f, 101.5f, 50.0f, 2450.0f]`
+  - **Ask inputs:** `[101.0f, 103.0f, 51.0f, 2450.5f]`
+  - **Expected spreads:** `[1.0f, 1.5f, 1.0f, 0.5f]`
+  - **Expected mid-prices:** `[100.5f, 102.25f, 50.5f, 2450.25f]`
+  - Reads outputs from native `MemorySegment`s, validates within `1e-6f` tolerance, prints actual arrays, and verifies input buffers remain unchanged.
+
+#### Negative Validation & Memory Lifecycle Tests (13)
+
+| # | Scenario | Expected Behavior / Exception |
+|---:|---|---|
+| 1 | Zero element count (`0L`) | `IllegalArgumentException` |
+| 2 | Negative element count (`-4L`) | `IllegalArgumentException` |
+| 3 | Undersized bid buffer | `IllegalArgumentException` |
+| 4 | Undersized ask buffer | `IllegalArgumentException` |
+| 5 | Undersized output buffer (`spreads` and `midPrices`) | `IllegalArgumentException` |
+| 6 | Read-only output buffer (`asReadOnly()`) | `IllegalArgumentException` |
+| 7 | Heap-backed input `MemorySegment` (`MemorySegment.ofArray(...)`) | `IllegalArgumentException` |
+| 8 | Released input `MemorySegment` (closed `Arena`) | `IllegalStateException` |
+| 9 | Overlapping input and output buffers (sliced from one parent `MemorySegment`) | `IllegalArgumentException` |
+| 10 | `NaN` market data | `IllegalArgumentException` (native status `-3`) |
+| 11 | Ask price lower than bid | `IllegalArgumentException` (native status `-4`) |
+| 12 | Invalid data in a later input element (`ask < bid` at index 3) | `IllegalArgumentException` (native status `-4`), pre-filled sentinel values in both output buffers completely unchanged, caller `Arena`s remain alive |
+| 13 | Calculation after `NativeLibrary.close()` | `IllegalStateException`, caller-owned input and output `Arena`s remain alive |
+
+### Expected Test Summary Output
+When all 14 checks pass, the harness prints `[PASS]` for each test, prints the computed `spreads` and `mid-prices`, exits with code `0`, and outputs:
+
+```text
+  Actual spreads:    [1.0, 1.5, 1.0, 0.5]
+  Actual mid-prices: [100.5, 102.25, 50.5, 2450.25]
+...
+=== Test Summary ===
+Total tests:  14
+Passed tests: 14
+Failed tests: 0
+Overall result: SUCCESS
+```
+
+### How to Interpret Test Failures
+- **CLI / startup errors (exit code `1` before tests run):** Missing argument, non-absolute DLL path, or missing DLL file prints `ERROR: ...` to `stderr`. Verify the DLL was built and an absolute path was passed.
+- **Individual test failure (`[FAIL] <testName> -> <reason>`):**
+  - `expected <Exception> but nothing was thrown` or `caught <OtherException>`: Validation or status mapping in `NativeMathService`, `NativeBindings`, `NativeLibrary`, or `panama_native.c` regressed.
+  - `expected message containing 'status -3' / 'status -4'`: C-level validation did not return the expected `PM_STATUS_*` code or `NativeMathService.interpretStatus` changed.
+  - `mismatch: expected ... but got ...`: Native calculation output, float precision, input immutability, or sentinel preservation failed.
+  - `Arena must remain alive`: Memory ownership boundary was violated.
+- **Summary on failure:** Prints `Failed tests: <N>`, lists each failing test name under `Failed test names:`, prints `Overall result: FAILURE`, and exits with code `1`.
+
+### Planned Additional Testing (Not Yet Implemented)
+- **Module 1 Integration Tests (Pending):** End-to-end tests connecting `NativeMathService` to Module 1's `storage.numeric.MarketDataBatch` remain pending until Module 1 integration is implemented.
+- **Standalone C Unit Tests (Optional Future Work):** Direct C test binary covering edge cases such as `NULL` pointers (`PM_STATUS_NULL_POINTER = -1`) and `SIZE_MAX` count overflow.
 
 ---
 
@@ -382,67 +490,52 @@ Every call to `NativeMathService.calculateMarketMetrics(...)` enforces:
 
 ## 19. Current Implementation Status
 
-### Implemented Scaffold Files
+### Implemented Files
 - `panama_native.h` and `panama_native.c`: `pm_calculate_market_metrics` with strict two-pass validation, documented status codes, and `__declspec(dllexport)` / `__cdecl` export.
 - `NativeLibrary.java`, `NativeBindings.java`, and `NativeMathService.java`: Java 25 FFM API integration (`SymbolLookup`, `Linker`, `FunctionDescriptor`, `MethodHandle.invokeExact`, `MemorySegment`, `Arena`).
+- `NativeIntegrationRuntimeTest.java`: Permanent standalone Java 25 FFM runtime test harness stored in the repository under `NativeCIntegration/src/test/java/nativeintegration/`.
 
-### Manually Executed Temporary Verification Results (Artifacts Removed)
+### Scope Distinction: Executed Tests vs. Included Driver Tests vs. Pending Integration
+1. **Tests included in the permanent test driver (`NativeIntegrationRuntimeTest.java`):** 14 self-contained scenarios (1 positive end-to-end calculation + 13 negative validation and memory-lifecycle checks).
+2. **Tests actually executed in the latest verification run:** All 14 scenarios in `NativeIntegrationRuntimeTest.java` were compiled and executed against a freshly compiled `panama_native.dll` using the commands in Section 17 (`14 passed, 0 failed`).
+3. **Module 1 integration tests (pending — NOT executed):** Integration between `NativeMathService` and Module 1 (`storage.numeric.MarketDataBatch`) has not been implemented or tested; no Module 1 integration pass is claimed.
 
-The build and runtime checks below were executed manually using temporary build artifacts and a temporary Java test driver outside the repository. **Both the temporary DLL and the temporary test driver have been removed**; no permanent automated test suite or test runner is stored in the repository.
+### Verified Build & Runtime Execution Results (Temporary Artifacts Cleaned Up)
+
+All verification below was run against `NativeIntegrationRuntimeTest.java` and a freshly compiled `panama_native.dll` built in `%TEMP%\panama_m3_permanent_tests`. After verification, `%TEMP%\panama_m3_permanent_tests` was removed so no binaries or `.class` files remain.
 
 #### Verified Environment
 - **OS:** Windows 11 x64 (64-bit)
-- **Java:** Oracle JDK 25.0.5.1 LTS (`amd64`)
-- **C Compiler:** MSVC 19.44.35221, x64
-- **Windows SDK:** 10.0.26100.0
-- **Native Library:** `panama_native.dll` (x64 / `PE32+`)
+- **Java:** Oracle JDK 25.0.5.1 LTS (`build 25.0.5.1+4-LTS-20`, `amd64`)
+- **C Compiler:** MSVC 19.44.35221 for x64
+- **Windows SDK:** `10.0.26100.0`
+- **Native Library:** `panama_native.dll` (x64 / `8664 machine (x64)`)
 
 #### Build & Export Verification
-- **C Compilation (`/W4 /WX /O2 /LD`):** Exit code `0`, zero warnings and zero errors.
-- **DLL Export Verification (`DUMPBIN`):** Confirmed x64 `PE32+` DLL (`8664 machine (x64)`) and unmangled exported symbol `pm_calculate_market_metrics`.
-- **Java Compilation (`javac`):** All three permanent Java classes compiled with exit code `0` and zero normal `javac` warnings or errors (runtime executed with `--enable-native-access=ALL-UNNAMED`).
+- **C Compilation (`/nologo /W4 /WX /O2 /LD`):** Exit code `0`, zero warnings and zero errors.
+- **DLL Export Verification (`DUMPBIN`):** Confirmed x64 machine header (`8664 machine (x64)`) and unmangled exported symbol `pm_calculate_market_metrics` (ordinal `1`).
+- **Java Compilation (`javac`):** All three production classes and `NativeIntegrationRuntimeTest.java` compiled together with exit code `0` (`javac -Xlint:all` produced zero warnings in `NativeIntegrationRuntimeTest.java` and only the 3 expected `[restricted]` FFM notices in `NativeLibrary.java` and `NativeBindings.java`).
 
-#### Positive Runtime Verification (`1 / 1 Passed`)
-- Java 25 (`amd64`) successfully loaded `panama_native.dll` through the Java 25 FFM API (`NativeLibrary` / `NativeBindings` / `NativeMathService`).
-- Spread and mid-price calculations returned correct results across all test observations:
-  - **Input Bid:** `[100.0, 101.5, 50.0, 2450.0]`
-  - **Input Ask:** `[101.0, 103.0, 51.0, 2450.5]`
-  - **Expected Spread:** `[1.0, 1.5, 1.0, 0.5]`
-  - **Expected Mid-Price:** `[100.5, 102.25, 50.5, 2450.25]`
-- **Outcome:** One positive end-to-end test passed; actual native outputs matched expected values within `1e-6f`.
-
-#### Negative Runtime Verification (`13 / 13 Passed`)
-1. Zero element count (`IllegalArgumentException`).
-2. Negative element count (`IllegalArgumentException`).
-3. Undersized bid buffer (`IllegalArgumentException`).
-4. Undersized ask buffer (`IllegalArgumentException`).
-5. Undersized output buffer (`IllegalArgumentException`).
-6. Read-only output buffer (`IllegalArgumentException`).
-7. Heap-backed input `MemorySegment` (`IllegalArgumentException`).
-8. Released input memory (`IllegalStateException`).
-9. Overlapping input and output buffers (`IllegalArgumentException`).
-10. `NaN` market data (`IllegalArgumentException`, status `-3`).
-11. Ask price lower than bid (`IllegalArgumentException`, status `-4`).
-12. Invalid later element leaves all outputs unchanged (`IllegalArgumentException`, status `-4`; pre-filled output buffers untouched).
-13. Native library closed before another calculation (`IllegalStateException`).
-
-**Overall Temporary Verification Summary:** `14 passed, 0 failed` (one positive end-to-end test passed + thirteen negative tests passed). Temporary test artifacts (the temporary test driver and compiled temporary DLL) were removed; a permanent automated test suite has not yet been added.
+#### Executed Runtime Verification (`14 / 14 Passed`)
+- **Positive (`1 / 1 Passed`):** Loaded `panama_native.dll` through `NativeLibrary` / `NativeBindings` / `NativeMathService`, printed actual spreads `[1.0, 1.5, 1.0, 0.5]` and actual mid-prices `[100.5, 102.25, 50.5, 2450.25]`, matched expected values within `1e-6f`, and verified input buffers remained unchanged.
+- **Negative (`13 / 13 Passed`):** Verified all 13 negative validation and memory-lifecycle scenarios (zero count, negative count, undersized bid/ask/output buffers, read-only output buffer, heap-backed input segment, released input segment, overlapping input/output buffers, `NaN` price status `-3`, `ask < bid` status `-4`, invalid later element preserving sentinel outputs and caller `Arena`s, and calculation after `NativeLibrary.close()` preserving caller `Arena`s).
+- **Overall Result:** `Total tests: 14`, `Passed tests: 14`, `Failed tests: 0`, `Overall result: SUCCESS` (exit code `0`).
 
 ### Not Yet Implemented / Pending
-- No permanent automated test suite or reproducible test driver has been added to the repository yet.
-- No integration code referencing `storage.numeric.MarketDataBatch` has been written yet.
+- No integration code or tests referencing Module 1's `storage.numeric.MarketDataBatch` have been written or executed yet.
 - No JMH performance benchmarks have been run yet.
+- No standalone C unit-test binary has been added yet.
 
 ---
 
 ## 20. Pending Work, Future Improvements & Engineering Considerations
 
 ### Remaining Tasks
-- **Permanent runtime test harness:** Add a repeatable C and Java FFM test suite once permanent test scaffolding is approved.
-- **Module 1 `MarketDataBatch` integration:** Connect `NativeMathService` to `storage.numeric.MarketDataBatch` pending Module 1 owner confirmation.
+- **Module 1 `MarketDataBatch` integration & tests:** Connect `NativeMathService` to `storage.numeric.MarketDataBatch` and add integration tests pending Module 1 owner confirmation.
 - **Float pointer alignment validation:** Validate 4-byte alignment of `float` `MemorySegment` addresses before crossing the native boundary.
 - **Concurrency-safe native library lifecycle:** Coordinate `NativeLibrary` closure with concurrent downcall invocations before introducing multi-threaded execution.
 - **Performance benchmarking:** Run JMH benchmarks comparing FFM native calls against pure Java baselines once `MarketDataBatch` integration is finalized.
+- **Optional standalone C unit tests:** Add direct C-level tests for `NULL` pointers (`-1`) and `SIZE_MAX` count bounds if needed.
 
 ### Additional Engineering Notes
 - Input-input buffer overlap is currently permitted for read-only `bidPrices`/`askPrices` buffers.
@@ -458,3 +551,4 @@ The build and runtime checks below were executed manually using temporary build 
 |---|---|---|
 | 2026-12-17 | `intern-arman` | Initial Module 3 scaffold: added `panama_native.h`, `panama_native.c`, `NativeLibrary.java`, `NativeBindings.java`, `NativeMathService.java`, and `README.md`. Verified MSVC x64 DLL build, `DUMPBIN` export, and JDK 25 compilation. |
 | 2026-12-17 | `intern-arman` | Updated `README.md` (Sections 17, 19, 20, 21) to document manually executed temporary x64 runtime verification (`14 passed, 0 failed`) and future engineering considerations. |
+| 2026-12-18 | `intern-arman` | Added permanent standalone Java 25 FFM runtime test harness `NativeIntegrationRuntimeTest.java` (1 positive + 13 negative tests) and updated `README.md` with build, compile, run, failure-interpretation, and verification details (`14 passed, 0 failed`). |

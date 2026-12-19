@@ -1,27 +1,30 @@
-import Exception.MemoryAllocationException;
-import Exception.MemoryNotAllocatedException;
+
+package memory;
+
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import java.util.Locale;
+
+import Exception.MemoryAllocationException;
+import Exception.MemoryNotAllocatedException;
 
 public class OffHeapMemoryAllocation implements AutoCloseable {
 
-    protected static final long OFF_HEAP_MEMORY_BYTES =
-            256L * 1024L * 1024L;
-
-    protected static final long CACHE_LINE_ALIGNMENT = 64L;
+    private static final long CACHE_LINE_ALIGNMENT = 64L;
 
     protected Arena arena;
     protected MemorySegment offHeapBlock;
-    private long allocatedMemoryBytes=0;
 
     private boolean closed = false;
+
+    // ==================================================
+    // 1. ALLOCATE MEMORY
+    // ==================================================
 
     public void allocateMemory() {
 
         if (closed) {
             throw new MemoryNotAllocatedException(
-                    "Memory has been closed and cannot be allocated again."
+                    "Allocator is closed and cannot allocate memory again."
             );
         }
 
@@ -30,64 +33,53 @@ public class OffHeapMemoryAllocation implements AutoCloseable {
                     "Memory has already been allocated."
             );
         }
+
         MemorySizeSelector.AllocationDecision decision;
-        try{
-            decision=MemorySizeSelector.selectForCurrentSystem();
 
-        }catch(IllegalStateException|IllegalArgumentException e){
-            throw new MemoryAllocationException("Unable to determine a safe off allocation size",e);
+        try {
 
+            decision = MemorySizeSelector.selectForCurrentSystem();
+
+        } catch (IllegalArgumentException | IllegalStateException e) {
+
+            throw new MemoryAllocationException(
+                    "Unable to select a safe native memory allocation.",
+                    e
+            );
         }
-        //Obtain the selected allocation size.
+
         long requestedBytes = decision.selectedBytes();
 
         Arena newArena = Arena.ofConfined();
 
         try {
+
             MemorySegment newBlock = newArena.allocate(
                     requestedBytes,
                     CACHE_LINE_ALIGNMENT
             );
-            //the actual allocated size verification.
-            if (newBlock.byteSize() != requestedBytes) {
 
+            if (newBlock.byteSize() != requestedBytes) {
                 throw new IllegalStateException(
-                        "Allocated memory size does not match "
-                                + "the requested size."
+                        "Allocated size differs from requested size."
                 );
             }
 
             this.arena = newArena;
             this.offHeapBlock = newBlock;
-            this.allocatedMemoryBytes = newBlock.byteSize();
 
-            //Display allocation information.
-                    System.out.println("\n========== MEMORY ALLOCATION ==========");
-
-            System.out.printf(
-                    Locale.ROOT,
-                    "Detected total RAM: %.2f GB%n",
-                    decision.totalMemoryBytes()
-                            / (1024.0 * 1024.0 * 1024.0)
-            );
-
-            System.out.printf(
-                    Locale.ROOT,
-                    "Detected free RAM: %.2f GB%n",
-                    decision.freeMemoryBytes()
-                            / (1024.0 * 1024.0 * 1024.0)
-            );
+            System.out.println("\n========== NATIVE MEMORY ALLOCATION ==========");
 
             System.out.println(
-                    "Total RAM allocation limit: "
-                            + decision.totalMemoryLimitBytes()
+                    "Detected total RAM: "
+                            + decision.totalMemoryBytes()
                             / (1024L * 1024L)
                             + " MB"
             );
 
             System.out.println(
-                    "Free RAM allocation budget: "
-                            + decision.freeMemoryBudgetBytes()
+                    "Detected free RAM: "
+                            + decision.freeMemoryBytes()
                             / (1024L * 1024L)
                             + " MB"
             );
@@ -101,8 +93,7 @@ public class OffHeapMemoryAllocation implements AutoCloseable {
             System.out.println(
                     "Actual allocated size: "
                             + newBlock.byteSize()
-                            / (1024L * 1024L)
-                            + " MB"
+                            + " bytes"
             );
 
             System.out.println(
@@ -111,25 +102,18 @@ public class OffHeapMemoryAllocation implements AutoCloseable {
                             + " bytes"
             );
 
-            System.out.println(
-                    "Off-heap memory allocated successfully."
-            );
+            System.out.println("Native memory allocated successfully.");
 
-            System.out.println("========================================");
-
+            System.out.println("==============================================");
 
         } catch (OutOfMemoryError e) {
 
-            // Release the temporary Arena if allocation fails.
-            closeAfterFailure(newArena, e);
-
-            // Preserve the original JVM memory error.
+            closeFailedArena(newArena, e);
             throw e;
 
         } catch (IllegalArgumentException | IllegalStateException e) {
 
-            // Release the temporary Arena.
-            closeAfterFailure(newArena, e);
+            closeFailedArena(newArena, e);
 
             throw new MemoryAllocationException(
                     "Failed to allocate "
@@ -142,15 +126,14 @@ public class OffHeapMemoryAllocation implements AutoCloseable {
 
 
     // ==================================================
-    // 2. CLEAN UP AFTER ALLOCATION FAILURE
+    // 2. CLEAN UP FAILED ALLOCATION
     // ==================================================
 
-    private void closeAfterFailure(
+    private void closeFailedArena(
             Arena failedArena,
             Throwable originalError) {
 
         try {
-
             failedArena.close();
 
         } catch (RuntimeException closeError) {
@@ -161,7 +144,7 @@ public class OffHeapMemoryAllocation implements AutoCloseable {
 
 
     // ==================================================
-    // 3. GET ALLOCATED MEMORY SEGMENT
+    // 3. INTERNAL MEMORY ACCESS
     // ==================================================
 
     protected MemorySegment getMemorySegment() {
@@ -169,7 +152,7 @@ public class OffHeapMemoryAllocation implements AutoCloseable {
         if (closed || arena == null || offHeapBlock == null) {
 
             throw new MemoryNotAllocatedException(
-                    "Off-heap memory is not available."
+                    "Off-heap memory is unavailable."
             );
         }
 
@@ -185,7 +168,17 @@ public class OffHeapMemoryAllocation implements AutoCloseable {
 
 
     // ==================================================
-    // 4. GET ACTUAL ALLOCATED MEMORY SIZE
+    // 4. PROVIDE MEMORY TO STORAGE COMPONENTS
+    // ==================================================
+
+    public MemorySegment getAllocatedSegment() {
+
+        return getMemorySegment();
+    }
+
+
+    // ==================================================
+    // 5. GET ALLOCATED SIZE
     // ==================================================
 
     public long getAllocatedMemoryBytes() {
@@ -195,7 +188,7 @@ public class OffHeapMemoryAllocation implements AutoCloseable {
 
 
     // ==================================================
-    // 5. RELEASE OFF-HEAP MEMORY
+    // 6. RELEASE MEMORY
     // ==================================================
 
     @Override
@@ -207,13 +200,10 @@ public class OffHeapMemoryAllocation implements AutoCloseable {
 
         if (arena != null) {
 
-            // If closing fails, retain the references so that
-            // cleanup can be attempted again.
             arena.close();
 
             arena = null;
             offHeapBlock = null;
-            allocatedMemoryBytes = 0;
         }
 
         closed = true;

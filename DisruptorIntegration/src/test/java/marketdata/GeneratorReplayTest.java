@@ -4,7 +4,7 @@ package marketdata;
 import org.junit.jupiter.api.Test;
 import storage.numeric.OffHeapFloatStorage;
 import storage.numeric.StoredMarketData;
-import validation.DummyMarketDataGenerator;
+
 
 import java.lang.foreign.Arena;
 
@@ -31,7 +31,16 @@ class GeneratorReplayTest {
             OffHeapFloatStorage direct =
                     newStorage(arena, 16_384);
 
-            DummyMarketDataGenerator.generate(direct, ticks);
+            for (long i = 0; i < ticks; i++) {
+                StoredMarketData data = ReferenceTickFactory.create(i);
+                direct.insert(
+                        data.timestamp(),
+                        data.bid(),
+                        data.ask(),
+                        data.bidQty(),
+                        data.askQty()
+                );
+            }
 
             // Second path: insertion through Disruptor.
             OffHeapFloatStorage viaPipeline =
@@ -110,7 +119,7 @@ class GeneratorReplayTest {
                         storage.readBySequence(seq).orElseThrow();
 
                 StoredMarketData expected =
-                        DummyMarketDataGenerator.create(seq);
+                        ReferenceTickFactory.create(seq);
 
                 assertEquals(
                         expected,

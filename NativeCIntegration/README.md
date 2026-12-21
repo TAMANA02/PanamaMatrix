@@ -552,3 +552,80 @@ All verification below was run against `NativeIntegrationRuntimeTest.java` and a
 | 2026-12-17 | `intern-arman` | Initial Module 3 scaffold: added `panama_native.h`, `panama_native.c`, `NativeLibrary.java`, `NativeBindings.java`, `NativeMathService.java`, and `README.md`. Verified MSVC x64 DLL build, `DUMPBIN` export, and JDK 25 compilation. |
 | 2026-12-17 | `intern-arman` | Updated `README.md` (Sections 17, 19, 20, 21) to document manually executed temporary x64 runtime verification (`14 passed, 0 failed`) and future engineering considerations. |
 | 2026-12-18 | `intern-arman` | Added permanent standalone Java 25 FFM runtime test harness `NativeIntegrationRuntimeTest.java` (1 positive + 13 negative tests) and updated `README.md` with build, compile, run, failure-interpretation, and verification details (`14 passed, 0 failed`). |
+
+
+---
+
+## Module 1 / Module 3 Integration
+
+### Integration boundary
+
+`MarketDataBatchProcessor` is the Module 3 adapter for Module 1's
+`storage.numeric.MarketDataBatch` API. It passes the batch's existing native bid and ask
+segments directly to `NativeMathService`; it does not copy the input price arrays and it
+does not close or otherwise take ownership of Module 1 memory.
+
+For each processed batch, the processor allocates two separate native output buffers for
+spread and mid-price. The returned `MarketDataBatchProcessor.BatchResult` owns those output
+buffers through a confined arena. Callers must close the result when finished reading it.
+The result exposes read-only output segments and indexed read methods.
+
+### Memory and thread-lifecycle contract
+
+- The caller must keep the Module 1 batch's backing arena alive for the complete synchronous
+  `process(...)` call.
+- Module 1 currently creates its storage arena with `Arena.ofConfined()`. Call
+  `MarketDataBatchProcessor` on that arena's owner thread.
+- Do not insert into or otherwise mutate the same `OffHeapFloatStorage` while a batch from
+  that storage is being processed. Read-only batch views prevent writes through the view;
+  they do not prevent the storage owner from overwriting the underlying circular-buffer slots.
+- The native C function is synchronous and does not retain the input pointers after returning.
+- `MarketDataBatchProcessor` does not own or close `NativeMathService`, `NativeLibrary`, or
+  Module 1's arena. The caller manages those lifetimes independently.
+- A `BatchResult` has its own confined output arena. Read its values on the processing thread
+  and close it with try-with-resources. Its output segments are invalid after close.
+
+### Standalone integration test
+
+`MarketDataBatchIntegrationTest` creates a small four-observation native allocation,
+inserts six observations to exercise the circular-buffer wrap boundary, reads two separate
+contiguous batches, and sends both batches through the real Module 3 DLL. The test checks
+sequence metadata, spread and mid-price values, read-only output views, unchanged input
+prices, and output invalidation after `BatchResult.close()`.
+
+The test uses only Java 25 APIs and the existing MSVC-built `panama_native.dll`; it introduces
+no Maven/Gradle dependency or third-party test framework. Run the C DLL build from Section 10
+first, then compile and execute from the repository root:
+
+```powershell
+$root = (Get-Location).Path
+$out = Join-Path $env:TEMP "panama_m1_m3_integration\classes"
+$dll = Join-Path $env:TEMP "panama_m3_permanent_tests\native\panama_native.dll"
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+javac -Xlint:all -d $out `
+  "OffHeapEngine\src\main\java\Exception\InvalidMarketDataException.java" `
+  "OffHeapEngine\src\main\java\Exception\MemoryNotAllocatedException.java" `
+  "OffHeapEngine\src\main\java\storage\numeric\StoredMarketData.java" `
+  "OffHeapEngine\src\main\java\storage\numeric\MarketDataBatch.java" `
+  "OffHeapEngine\src\main\java\storage\numeric\OffHeapFloatStorage.java" `
+  "NativeCIntegration\src\main\java\nativeintegration\NativeLibrary.java" `
+  "NativeCIntegration\src\main\java\nativeintegration\NativeBindings.java" `
+  "NativeCIntegration\src\main\java\nativeintegration\NativeMathService.java" `
+  "NativeCIntegration\src\main\java\nativeintegration\MarketDataBatchProcessor.java" `
+  "NativeCIntegration\src\test\java\nativeintegration\NativeIntegrationRuntimeTest.java" `
+  "NativeCIntegration\src\test\java\nativeintegration\MarketDataBatchIntegrationTest.java"
+
+if ($LASTEXITCODE -ne 0) { throw "Java compilation failed." }
+if (-not (Test-Path $dll)) { throw "Native DLL not found: $dll. Build it using Section 10 first." }
+
+java --enable-native-access=ALL-UNNAMED -cp $out `
+  nativeintegration.NativeIntegrationRuntimeTest $dll
+if ($LASTEXITCODE -ne 0) { throw "Module 3 runtime tests failed." }
+
+java --enable-native-access=ALL-UNNAMED -cp $out `
+  nativeintegration.MarketDataBatchIntegrationTest $dll
+if ($LASTEXITCODE -ne 0) { throw "Module 1 / Module 3 integration test failed." }
+```
+
+Build output remains under `%TEMP%` and must not be committed to Git.

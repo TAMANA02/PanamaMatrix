@@ -73,3 +73,52 @@ Measured using HdrHistogram with 300,000 measured ticks after 200,000 warm-up ti
 All three benchmark runs completed successfully, measuring 300,000 ticks each with no rejected ticks.
 
 Results vary due to operating-system scheduling and background activity. The median and p99 latency remained relatively stable across runs.
+
+
+## Throughput Benchmark (End-to-End)
+
+Measured the complete ingestion pipeline:
+
+Producer → Disruptor Ring Buffer → Consumer → Off-Heap Storage
+
+### Benchmark configuration
+
+- Ring buffer size: 16,384
+- Warm-up: 500,000 ticks per strategy
+- Measured runs: 3 per strategy
+- Ticks per measured run: 2,000,000
+- Storage allocation: 32 MB
+- Storage capacity: 1,048,576 observations
+- Storage mode: Circular reuse after reaching capacity
+- Wait strategies: BusySpin, Yielding, Sleeping, Blocking
+
+### Results
+
+Throughput is reported in million ticks per second.
+The median is calculated from three measured runs.
+
+| Wait Strategy | Run 1 | Run 2 | Run 3 | Median |
+|---|---:|---:|---:|---:|
+| BusySpin | 10.64 | 10.22 | 15.97 | 10.64 |
+| Yielding | 9.94 | 9.56 | 9.93 | 9.93 |
+| Sleeping | 8.95 | 11.84 | 6.77 | 8.95 |
+| Blocking | 4.60 | 5.44 | 7.82 | 5.44 |
+
+### Environment
+
+- JVM: Java HotSpot 64-Bit Server VM 25.0.5.1
+- OS: Windows 11
+- Available processors reported by JVM: 12
+- CPU: AMD Ryzen 5 5500U
+- RAM: 16 GB
+
+### Observations
+
+- BusySpin achieved the highest median throughput at 10.64 million ticks/s.
+- Yielding achieved 9.93 million ticks/s, close to BusySpin.
+- Sleeping achieved 8.95 million ticks/s.
+- Blocking achieved 5.44 million ticks/s.
+- BusySpin provides high throughput at the cost of higher CPU consumption.
+- Blocking reduces active CPU usage while waiting but had the lowest throughput in this benchmark.
+
+These results represent this machine and benchmark configuration, not universal performance guarantees.

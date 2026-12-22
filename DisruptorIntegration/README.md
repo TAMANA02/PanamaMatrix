@@ -43,4 +43,33 @@ mvn clean test
 
 ## Measurements
 
-In progress.
+## Latency (publish-to-write)
+
+Measured using HdrHistogram with 300,000 measured ticks after 200,000 warm-up ticks, paced at 100,000 ticks/second.
+
+**Configuration:**
+- Ring size: 16,384
+- Wait strategy: YieldingWaitStrategy
+- Storage: 32 MB off-heap memory
+- Arena: Shared
+- Measurement: Producer publish timestamp to completion of storage insertion
+
+**Benchmark results (microseconds):**
+
+| Percentile / Metric | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|
+| Mean | 0.31 | 0.34 | 0.55 |
+| p50 | 0.20 | 0.30 | 0.20 |
+| p90 | 0.30 | 0.30 | 0.30 |
+| p99 | 0.60 | 0.60 | 0.70 |
+| p99.9 | 22.61 | 22.91 | 67.01 |
+| Maximum | 230.02 | 243.07 | 881.66 |
+
+**Environment:**
+- JVM: Java HotSpot 64-Bit Server VM 25.0.5.1
+- OS: Windows 11
+- Available processors: 12
+
+All three benchmark runs completed successfully, measuring 300,000 ticks each with no rejected ticks.
+
+Results vary due to operating-system scheduling and background activity. The median and p99 latency remained relatively stable across runs.

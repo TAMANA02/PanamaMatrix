@@ -6,4 +6,5 @@ public final class TickEvent {
     public float ask;
     public long bidQty;
     public long askQty;
+    public long publishNanos;
 }

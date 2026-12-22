@@ -1,37 +1,49 @@
 package processing.vector;
+
 import java.lang.foreign.MemorySegment;
 
-public record  ProcessedData(
+public record ProcessedData(
         long firstSequence,
         long elementCount,
         MemorySegment midPrices,
         MemorySegment spreads
-){
+) {
     public ProcessedData {
-
         if (firstSequence < 0 || elementCount <= 0) {
-            throw new IllegalArgumentException(
-                    "Invalid processed data metadata."
-            );
+            throw new IllegalArgumentException("Invalid processed data metadata.");
         }
 
         if (midPrices == null || spreads == null) {
-            throw new IllegalArgumentException(
-                    "Output memory segments cannot be null."
-            );
+            throw new IllegalArgumentException("Output memory cannot be null.");
         }
 
-        long requiredBytes = Math.multiplyExact(
-                elementCount,
-                Float.BYTES
-        );
+        long expectedBytes = Math.multiplyExact(elementCount, Float.BYTES);
 
-        if (midPrices.byteSize() != requiredBytes
-                || spreads.byteSize() != requiredBytes) {
+        if (midPrices.byteSize() != expectedBytes
+                || spreads.byteSize() != expectedBytes) {
+            throw new IllegalArgumentException("Invalid output memory size.");
+        }
 
-            throw new IllegalArgumentException(
-                    "Invalid output memory region sizes."
-            );
+        if (!midPrices.isReadOnly() || !spreads.isReadOnly()) {
+            throw new IllegalArgumentException("Output views must be read-only.");
+        }
+    }
+
+    public float midPriceAt(long index) {
+        checkIndex(index);
+        return midPrices.getAtIndex(
+                java.lang.foreign.ValueLayout.JAVA_FLOAT, index);
+    }
+
+    public float spreadAt(long index) {
+        checkIndex(index);
+        return spreads.getAtIndex(
+                java.lang.foreign.ValueLayout.JAVA_FLOAT, index);
+    }
+
+    private void checkIndex(long index) {
+        if (index < 0 || index >= elementCount) {
+            throw new IndexOutOfBoundsException("Invalid index: " + index);
         }
     }
 }

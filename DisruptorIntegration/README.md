@@ -122,3 +122,54 @@ The median is calculated from three measured runs.
 - Blocking reduces active CPU usage while waiting but had the lowest throughput in this benchmark.
 
 These results represent this machine and benchmark configuration, not universal performance guarantees.
+
+
+## Comparison with ArrayBlockingQueue
+
+Compared the Disruptor pipeline against Java's standard ArrayBlockingQueue using the same OffHeapFloatStorage write.
+
+### Latency comparison
+
+Pacing rate: 100,000 ticks/s  
+Warm-up: 100,000 ticks  
+Measured ticks: 200,000 per implementation
+
+| Contestant | p50 (µs) | p99 (µs) | p99.9 (µs) | Max (µs) |
+|---|---:|---:|---:|---:|
+| Disruptor BusySpin | 0.10 | 0.60 | 21.81 | 248.06 |
+| Disruptor Yielding | 0.30 | 0.60 | 476.42 | 3475.46 |
+| Disruptor Sleeping | 0.30 | 1604.61 | 1948.67 | 2709.50 |
+| Disruptor Blocking | 8.50 | 22.70 | 39.42 | 237.44 |
+| ArrayBlockingQueue | 8.41 | 115.52 | 1422.34 | 3260.42 |
+
+### Throughput comparison
+
+Throughput is measured in million ticks per second.
+
+| Implementation | Median throughput |
+|---|---:|
+| Disruptor BusySpin | 9.82 |
+| Disruptor Yielding | 12.47 |
+| Disruptor Sleeping | 10.85 |
+| Disruptor Blocking | 8.83 |
+| ArrayBlockingQueue | 9.42 |
+
+ArrayBlockingQueue throughput was measured using three runs of 2,000,000 ticks each, after a warm-up run.
+
+### Observations
+
+- BusySpin achieved the lowest median latency at 0.10 µs.
+- Yielding achieved the highest throughput at 12.47 million ticks/s.
+- Sleeping showed higher tail latency due to consumer wake-up delays.
+- ArrayBlockingQueue achieved 9.42 million ticks/s.
+- The Disruptor uses preallocated ring-buffer slots and sequence-based coordination, while ArrayBlockingQueue uses locking and allocates a QueueTick object for every tick.
+
+Note: Latency timestamp boundaries differ slightly. The Disruptor timestamp is recorded after ring-slot claim, while ArrayBlockingQueue timestamps before queue.put(). Results are specific to this test environment.
+
+### Environment
+
+- CPU: AMD Ryzen 5 5500U
+- RAM: 16 GB
+- JVM: Java HotSpot 64-Bit Server VM 25.0.5.1
+- OS: Windows 11
+- Available processors: 12

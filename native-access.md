@@ -1,867 +1,684 @@
-# Native Access to Off-Heap Market Data (Java 25 Project Panama)
 
-This document explains how Java applications and native C/C++ libraries can access market data stored in `OffHeapFloatStorage`.
+# Off-Heap Memory and Vector Processing Data Access
 
-It follows the storage interfaces currently being developed in this repository. The Java storage API is the existing integration boundary. `NativeMathBridge` and the native processing examples are the proposed next integration step.
+## 1. Purpose
 
-> **Implementation status:** Java-side native allocation, Structure of Arrays (SoA) storage, sequence-based reads and contiguous batch views are part of the current implementation. The C/C++ bridge is the next development step and has not yet been integrated into the application.
+This document explains how application modules can access market data stored in the off-heap memory engine, how Java Foreign Function & Memory (FFM) API manages that memory, and how to retrieve calculated results from the Vector API processing layer.
+
+The main objective is to explain the available methods for:
+
+- Reading individual market-data observations from off-heap storage.
+- Retrieving contiguous batches of observations.
+- Accessing bid, ask, timestamp and quantity data through MemorySegment views.
+- Calculating metrics such as mid-price and spread using the Java Vector API.
+- Retrieving processed results and passing them to other application components for further calculations.
+
+The focus is on the Java interfaces currently implemented in the project. These interfaces allow downstream modules to access data without depending on the internal memory allocation and offset calculations.
 
 ---
 
-## 1. Why expose off-heap memory to C/C++?
-
-The application allocates native memory using Java's Foreign Function and Memory (FFM) API.
-
-`OffHeapFloatStorage` divides this allocation into separate typed memory regions and stores incoming market data directly in those regions.
-
-A native C/C++ function can receive the address of one of these regions and process the values directly.
-
-This avoids allocating another C/C++ buffer and copying the same market data into it before every calculation.
-
-This approach provides a **zero-copy data hand-off** between Java and native code. It does not automatically guarantee better performance. Performance must be measured against equivalent Java scalar and Java Vector API implementations.
-
-### Intended data flow
+## 2. Overall Data Flow
 
 ```text
-Dummy generator / Future market-data source
-                    |
-                    v
-           OffHeapFloatStorage
-                    |
-          readContiguousBatch(...)
-                    |
-                    v
-           MarketDataBatch
-                    |
-                    v
-            NativeMathBridge
-             (Java 25 FFM)
-                    |
-                    v
-            Native C / C++
-                    |
-                    v
-          Pricing / Risk Results
+Market Data Generator / Producer
+              |
+              v
+       OffHeapFloatStorage
+        (FFM MemorySegment)
+              |
+       Storage Read Methods
+              |
+              v
+         MarketDataBatch
+              |
+              v
+         VectorDataService
+              |
+              v
+          VectorProcessor
+            (Vector API)
+              |
+              v
+           ProcessedData
+              |
+              v
+     Other Application Modules
 ```
+
+### Component Responsibilities
+
+| Component | Responsibility |
+|---|---|
+| `OffHeapMemoryAllocation` | Allocates and manages off-heap memory using Arena and MemorySegment. |
+| `OffHeapFloatStorage` | Stores and provides access to raw market data. |
+| `MarketDataBatch` | Provides bounded read-only views of contiguous market-data observations. |
+| `VectorDataService` | Retrieves batches and coordinates vector processing. |
+| `VectorProcessor` | Performs numerical calculations using the Java Vector API. |
+| `ProcessedData` | Exposes calculated results such as mid-prices and spreads. |
+| `ProcessedDataConsumer` | Provides an interface for passing processed results to another component. |
 
 ---
 
-## 2. Current off-heap storage layout
+## 3. Off-Heap Memory and Java FFM API
 
-The active storage design uses one native allocation with a **Structure of Arrays (SoA)** architecture.
+The project uses the Java Foreign Function & Memory (FFM) API to allocate and access memory outside the Java heap.
 
-Each market-data field has its own contiguous memory region.
+The main FFM concepts used are:
 
-| Region | Java Type | C/C++ Type | Bytes per Observation |
-|---|---|---|---:|
-| Timestamps | `long` | `int64_t` | 8 |
-| Bid Prices | `float` | `float` | 4 |
-| Ask Prices | `float` | `float` | 4 |
-| Bid Quantities | `long` | `int64_t` | 8 |
-| Ask Quantities | `long` | `int64_t` | 8 |
-| **Total** | | | **32 bytes** |
+| FFM Concept | Purpose |
+|---|---|
+| `Arena` | Controls the lifetime of off-heap memory allocation. |
+| `MemorySegment` | Represents a bounded region of memory and provides access to its contents. |
+| `ValueLayout` | Defines the data type used when reading and writing values. |
+| `asSlice()` | Creates a bounded view of a particular memory region. |
+| `asReadOnly()` | Creates a read-only view of a memory segment. |
 
-For a capacity of `N` observations:
+### Arena Management
+
+The Arena controls the lifetime of allocated memory.
+
+The storage implementation uses the allocated MemorySegment to organize the market-data fields into separate memory regions.
+
+The Arena must remain open while the storage or any memory views backed by it are being accessed.
+
+`Arena.ofShared()` allows access from multiple Java threads, whereas `Arena.ofConfined()` restricts access to its owning thread.
+
+A shared Arena does not automatically provide synchronization between producers and consumers.
+
+---
+
+## 4. Off-Heap Memory Layout
+
+The storage implementation uses a Structure of Arrays (SoA) approach.
+
+Instead of storing all market-data fields together in individual records, the data is organized into separate contiguous memory regions.
+
+| Data Field | Java Type | Memory per Observation |
+|---|---|---:|
+| Timestamp | `long` | 8 bytes |
+| Bid Price | `float` | 4 bytes |
+| Ask Price | `float` | 4 bytes |
+| Bid Quantity | `long` | 8 bytes |
+| Ask Quantity | `long` | 8 bytes |
+| **Total** | | **32 bytes** |
+
+For N observations:
 
 ```text
 Total Memory = N × 32 bytes
 ```
 
-This excludes allocator and application bookkeeping.
+### Memory Region Organization
 
-Timestamps and quantities remain 64-bit integers. They should not be converted to `float`, because a 32-bit floating-point value cannot represent all large integer values exactly.
+```text
+Allocated MemorySegment
+|
+|-- Timestamp Region
+|
+|-- Bid Price Region
+|
+|-- Ask Price Region
+|
+|-- Bid Quantity Region
+|
+|-- Ask Quantity Region
+```
+
+This structure allows individual fields to be accessed independently.
+
+The contiguous bid and ask price regions are particularly useful for Vector API calculations because multiple float values can be processed together.
 
 ---
 
-## 3. Current Java storage interface
+## 5. Methods for Accessing Raw Off-Heap Data
 
-The following methods represent the current storage access interface.
+The `OffHeapFloatStorage` class provides methods to retrieve individual observations and batches of observations.
 
-Application code and the native bridge should use these methods rather than accessing internal memory offsets directly.
+### 5.1 `read(long logicalIndex)`
 
-### OffHeapFloatStorage
-
-| Method | Purpose | When to Use |
-|---|---|---|
-| `read(long logicalIndex)` | Reads one retained observation using its logical position. | Reading individual records. |
-| `readBySequence(long sequence)` | Retrieves an observation using its sequence number and returns `Optional<StoredMarketData>`. | Accessing a specific observation. |
-| `findByTimestamp(long timestamp)` | Searches for an observation using its timestamp. | Occasional timestamp lookups. |
-| `readContiguousBatch(long firstSequence, long maxElements)` | Returns a contiguous, read-only batch view of available observations. | Passing batches to the mathematical engine or native functions. |
-| `getBidPricesView()` | Exposes a read-only view of the bid-price region. | Inspecting bid-price storage. |
-| `getAskPricesView()` | Exposes a read-only view of the ask-price region. | Inspecting ask-price storage. |
-
-**Important:** `findByTimestamp()` currently uses a linear search. It is suitable for smaller test datasets but may require a separate indexing strategy for millions of observations.
-
-### StoredMarketData
-
-`StoredMarketData` represents one retrieved market-data observation.
-
-Its record components provide:
-
-- Sequence number
-- Timestamp
-- Bid price
-- Ask price
-- Bid quantity
-- Ask quantity
-
-Reading one observation creates a normal Java value object. It is useful for application logic and displaying individual records.
-
-For native processing, use `MarketDataBatch` instead.
-
-### MarketDataBatch
-
-`MarketDataBatch` represents a contiguous range of observations using read-only slices of the existing native allocation.
-
-| Accessor | Meaning |
-|---|---|
-| `firstSequence()` | Sequence number of the first observation. |
-| `elementCount()` | Number of observations in the batch. |
-| `timestamps()` | Read-only timestamp memory view. |
-| `bidPrices()` | Read-only bid-price memory view. |
-| `askPrices()` | Read-only ask-price memory view. |
-| `bidQuantities()` | Read-only bid-quantity memory view. |
-| `askQuantities()` | Read-only ask-quantity memory view. |
-
-The batch also provides indexed accessors:
+Reads an observation using its logical position in the retained storage.
 
 ```java
-timestampAt(index);
-bidAt(index);
-askAt(index);
-bidQtyAt(index);
-askQtyAt(index);
+StoredMarketData data = storage.read(logicalIndex);
 ```
 
-These methods are useful for Java-side inspection and validation.
+Useful when a particular observation is required by its position.
 
-The memory views share the existing native allocation. Creating these slices does not copy the underlying market-data values into separate arrays or buffers.
+### 5.2 `readBySequence(long sequence)`
 
-### Sequence and ring-buffer behaviour
-
-The storage uses a ring buffer. When its capacity is reached, newly inserted observations overwrite the oldest retained slots.
-
-Sequence numbers continue increasing even when physical slots are reused.
-
-- `read(logicalIndex)` accesses the currently retained observations in logical order.
-- `readBySequence(sequence)` retrieves an observation using its sequence number.
-- A sequence that has already been overwritten is rejected.
-- A future sequence that has not yet been written produces an empty result.
-- `readContiguousBatch(firstSequence, maxElements)` returns a batch limited by the requested count, available observations and physical ring-buffer boundary.
-
-If a requested chronological range crosses the physical end of the ring buffer, process the first returned batch and request the next one using:
+Retrieves an observation using its logical sequence number.
 
 ```java
-nextSequence = batch.firstSequence() + batch.elementCount();
+storage.readBySequence(sequence).ifPresent(data -> {
+
+    System.out.println("Sequence: " + data.sequence());
+    System.out.println("Timestamp: " + data.timestamp());
+    System.out.println("Bid: " + data.bid());
+    System.out.println("Ask: " + data.ask());
+    System.out.println("Bid Quantity: " + data.bidQty());
+    System.out.println("Ask Quantity: " + data.askQty());
+
+});
 ```
 
-For native processing, prefer `readContiguousBatch()` rather than passing the entire physical bid or ask region and assuming it is in chronological order.
+This method returns an `Optional<StoredMarketData>`.
 
----
+It is useful when another component needs to retrieve a particular observation without directly accessing the underlying MemorySegment.
 
-## 4. Reading data using the current Java interface
+### 5.3 `findByTimestamp(long timestamp)`
 
-### Read one observation by sequence
+Searches for an observation using its timestamp.
 
 ```java
-storage.readBySequence(sequence).ifPresentOrElse(
-    data -> System.out.println(
-        "Sequence: " + data.sequence()
-            + ", Bid: " + data.bid()
-            + ", Ask: " + data.ask()
-    ),
-    () -> System.out.println(
-        "Sequence has not been written yet."
-    )
-);
+storage.findByTimestamp(timestamp);
 ```
 
-### Obtain a contiguous batch
+Useful when locating a particular observation by time.
+
+The current lookup implementation uses linear searching, so it is more suitable for occasional lookups than repeated large-scale queries.
+
+### 5.4 `readContiguousBatch(long firstSequence, long maxElements)`
+
+This is one of the most important methods for downstream processing.
 
 ```java
 var batchResult =
-    storage.readContiguousBatch(firstSequence, 1024);
+        storage.readContiguousBatch(firstSequence, 1024);
 
 if (batchResult.isPresent()) {
 
     MarketDataBatch batch = batchResult.get();
 
-    System.out.println(
-        "First sequence: " + batch.firstSequence()
-    );
+    System.out.println("First Sequence: "
+            + batch.firstSequence());
 
-    System.out.println(
-        "Batch size: " + batch.elementCount()
-    );
+    System.out.println("Elements: "
+            + batch.elementCount());
 
-    System.out.println(
-        "First bid: " + batch.bidAt(0)
-    );
 }
 ```
 
-The returned `MarketDataBatch` contains views over the existing native allocation.
+This method returns an `Optional<MarketDataBatch>`.
 
----
+It provides a bounded contiguous view of the requested observations without copying all the underlying market data into Java arrays.
 
-## 5. Native C function example
+It is particularly useful when processing large amounts of data through the Vector API.
 
-Begin with a simple native function that calculates the average bid price.
+### 5.5 Direct Price Memory Views
 
-This is a useful first integration test because its result can be compared against a Java scalar calculation.
-
-Create:
-
-`native/native_math.c`
-
-```c
-#include <stdint.h>
-
-/*
- * Reads bid prices directly from memory owned by Java.
- *
- * The pointer is borrowed.
- * Native code must not free or retain this pointer.
- */
-
-double calculate_average_bid(
-    const float* bids,
-    int64_t count
-) {
-
-    if (bids == 0 || count <= 0) {
-        return 0.0;
-    }
-
-    double sum = 0.0;
-
-    for (int64_t i = 0; i < count; i++) {
-        sum += (double) bids[i];
-    }
-
-    return sum / (double) count;
-}
-```
-
-The `const float*` parameter indicates that the function only reads the bid-price values.
-
-The native function does not own the memory and must not call `free()` on it.
-
-### C++ equivalent
-
-When implementing the same function in C++, use C linkage so that the exported function name is available to Java's symbol lookup.
-
-```cpp
-#include <cstdint>
-
-extern "C" double calculate_average_bid(
-    const float* bids,
-    std::int64_t count
-) {
-
-    if (bids == nullptr || count <= 0) {
-        return 0.0;
-    }
-
-    double sum = 0.0;
-
-    for (std::int64_t i = 0; i < count; ++i) {
-        sum += static_cast<double>(bids[i]);
-    }
-
-    return sum / static_cast<double>(count);
-}
-```
-
-On Windows, ensure that the compiler and linker export the function symbol from the DLL. Depending on the toolchain, this may require an export definition or compiler-specific export annotation.
-
----
-
-## 6. Build the native library
-
-Build the native library for the same operating system and CPU architecture as the JVM that will load it.
-
-### Linux
-
-```bash
-gcc -O3 -fPIC -shared native/native_math.c -o native/libnative_math.so
-```
-
-### Windows with MinGW GCC
-
-```powershell
-gcc -O3 -shared native/native_math.c -o native/native-math.dll
-```
-
-### macOS
-
-```bash
-clang -O3 -fPIC -dynamiclib native/native_math.c -o native/libnative_math.dylib
-```
-
-For C++ source files, use `g++` or `clang++` with the `.cpp` source file.
-
-These commands are starting points. Compiler flags and symbol-export settings may need adjustments for the installed toolchain.
-
----
-
-## 7. Java 25 FFM bridge
-
-Keep native integration in a separate class.
-
-Its responsibility is to load the native library and invoke its exported functions. It should not allocate or close the market-data storage.
-
-Suggested location:
-
-```text
-src/main/java/nativebridge/NativeMathBridge.java
-```
-
-### Example Java implementation
-
-This example connects Java to the C function `calculate_average_bid()`.
+The storage also exposes read-only views of the price regions:
 
 ```java
-package nativebridge;
+storage.getBidPricesView();
 
-import java.lang.foreign.Arena;
-import java.lang.foreign.FunctionDescriptor;
-import java.lang.foreign.Linker;
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.SymbolLookup;
+storage.getAskPricesView();
+```
 
-import java.lang.invoke.MethodHandle;
-import java.nio.file.Path;
+These methods are useful when a component needs direct read access to the underlying price regions.
 
-import static java.lang.foreign.ValueLayout.ADDRESS;
-import static java.lang.foreign.ValueLayout.JAVA_DOUBLE;
-import static java.lang.foreign.ValueLayout.JAVA_LONG;
+They should be used with an understanding of the storage's ring-buffer layout and sequence mapping. For chronological processing, prefer `readContiguousBatch()`.
 
-public final class NativeMathBridge implements AutoCloseable {
+---
 
-    private final Arena libraryArena;
+## 6. MarketDataBatch: Accessing Batch Data
 
-    private final MethodHandle calculateAverageBidHandle;
+`MarketDataBatch` provides a structured interface for accessing a contiguous group of observations.
 
-    public NativeMathBridge(Path nativeLibraryPath) {
+It contains the following metadata:
 
-        this.libraryArena = Arena.ofShared();
+```java
+batch.firstSequence();
 
-        try {
+batch.elementCount();
+```
 
-            SymbolLookup library =
-                SymbolLookup.libraryLookup(
-                    nativeLibraryPath.toAbsolutePath(),
-                    libraryArena
-                );
+### Individual Value Accessors
 
-            MemorySegment functionAddress =
-                library.findOrThrow("calculate_average_bid");
+| Method | Description |
+|---|---|
+| `timestampAt(index)` | Retrieves a timestamp. |
+| `bidAt(index)` | Retrieves a bid price. |
+| `askAt(index)` | Retrieves an ask price. |
+| `bidQtyAt(index)` | Retrieves a bid quantity. |
+| `askQtyAt(index)` | Retrieves an ask quantity. |
 
-            Linker linker = Linker.nativeLinker();
+Example:
 
-            this.calculateAverageBidHandle =
-                linker.downcallHandle(
-                    functionAddress,
-                    FunctionDescriptor.of(
-                        JAVA_DOUBLE,
-                        ADDRESS,
-                        JAVA_LONG
-                    )
-                );
+```java
+for (long i = 0; i < batch.elementCount(); i++) {
 
-        } catch (RuntimeException | Error exception) {
+    long timestamp = batch.timestampAt(i);
 
-            libraryArena.close();
+    float bid = batch.bidAt(i);
 
-            throw exception;
-        }
-    }
+    float ask = batch.askAt(i);
 
-    /**
-     * Calculates the average of contiguous bid prices.
-     *
-     * The supplied MemorySegment must remain alive
-     * and unchanged for the duration of the native call.
-     */
-    public double calculateAverageBid(
-            MemorySegment bidPrices,
-            long count
-    ) throws Throwable {
+    long bidQty = batch.bidQtyAt(i);
 
-        if (bidPrices == null || !bidPrices.isNative()) {
+    long askQty = batch.askQtyAt(i);
 
-            throw new IllegalArgumentException(
-                "A native bid-price MemorySegment is required."
-            );
-        }
+}
+```
 
-        if (count <= 0) {
+### MemorySegment Accessors
 
-            throw new IllegalArgumentException(
-                "Count must be greater than zero."
-            );
-        }
+`MarketDataBatch` also provides direct access to its bounded memory views.
 
-        long requiredBytes =
-            Math.multiplyExact(count, Float.BYTES);
+```java
+batch.timestamps();
 
-        if (bidPrices.byteSize() < requiredBytes) {
+batch.bidPrices();
 
-            throw new IllegalArgumentException(
-                "The bid-price segment is smaller than the requested count."
-            );
-        }
+batch.askPrices();
 
-        /*
-         * ADDRESS uses MemorySegment as its Java carrier.
-         * The native function receives the address of this segment.
-         */
-        return (double) calculateAverageBidHandle.invokeExact(
-            bidPrices,
-            count
-        );
-    }
+batch.bidQuantities();
+
+batch.askQuantities();
+```
+
+These methods return the corresponding MemorySegment views.
+
+The views are read-only and represent the selected batch region of the original off-heap allocation.
+
+They are useful for passing contiguous data to processing methods without individually retrieving every value through Java accessor methods.
+
+---
+
+## 7. Sequence Numbers and Ring Buffer Access
+
+The storage uses a ring-buffer mechanism.
+
+When the allocated capacity is reached, new observations reuse existing physical positions and overwrite older retained observations.
+
+Logical sequence numbers continue increasing even when physical positions are reused.
+
+Important points:
+
+- A sequence number can be read while its observation is retained.
+- Overwritten observations are no longer available.
+- Future sequence numbers cannot be retrieved before insertion.
+- A contiguous batch cannot cross a physical ring-buffer boundary.
+
+If the requested data spans a ring-buffer boundary, multiple batch reads may be required.
+
+The next sequence can be calculated using:
+
+```java
+long nextSequence =
+        batch.firstSequence() + batch.elementCount();
+```
+
+This allows a consumer to continue reading subsequent batches.
+
+---
+
+## 8. Java Vector API Processing Layer
+
+The Vector API processing layer reads a `MarketDataBatch` and performs numerical calculations on the bid and ask price regions.
+
+The processing architecture separates the responsibilities of data retrieval and numerical calculations.
+
+### 8.1 VectorDataService
+
+`VectorDataService` acts as the main access point for processing raw market data.
+
+Its main method is:
+
+```java
+ProcessedData processed =
+        vectorDataService.processBatch(firstSequence, batchSize);
+```
+
+Parameters:
+
+- `firstSequence`: Starting logical sequence number.
+- `batchSize`: Maximum number of observations requested for processing.
+
+The service:
+
+1. Retrieves a contiguous batch from `OffHeapFloatStorage`.
+2. Allocates output memory for the actual batch size.
+3. Invokes the VectorProcessor.
+4. Returns a ProcessedData object containing the calculated results.
+
+This allows another application component to request processed data without directly managing Vector API operations or output memory allocation.
+
+### 8.2 VectorProcessor
+
+`VectorProcessor` performs numerical calculations using the Java Vector API.
+
+The current calculations include:
+
+**Mid-Price Calculation**
+
+```text
+Mid Price = (Bid Price + Ask Price) / 2
+```
+
+**Spread Calculation**
+
+```text
+Spread = Ask Price - Bid Price
+```
+
+The processor reads bid and ask values from the batch's MemorySegment views and stores calculated results in separate output memory regions.
+
+It uses vector operations to process multiple float values together, with scalar processing for any remaining elements that do not fill a complete vector.
+
+The original market-data memory is not modified during these calculations.
+
+---
+
+## 9. Accessing Vector API Results through ProcessedData
+
+`ProcessedData` provides the interface for retrieving the calculated metrics.
+
+It currently contains:
+
+| Component / Method | Description |
+|---|---|
+| `firstSequence()` | First sequence number of the processed batch. |
+| `elementCount()` | Number of processed observations. |
+| `midPrices()` | Read-only MemorySegment containing calculated mid-prices. |
+| `spreads()` | Read-only MemorySegment containing calculated spreads. |
+| `midPriceAt(index)` | Retrieves an individual calculated mid-price. |
+| `spreadAt(index)` | Retrieves an individual calculated spread. |
+
+### 9.1 Accessing Individual Results
+
+```java
+ProcessedData processed =
+        vectorDataService.processBatch(0, 1024);
+
+float midPrice = processed.midPriceAt(0);
+
+float spread = processed.spreadAt(0);
+```
+
+The index is relative to the processed batch, not the global sequence number.
+
+### 9.2 Iterating through Processed Results
+
+```java
+for (long i = 0; i < processed.elementCount(); i++) {
+
+    float midPrice = processed.midPriceAt(i);
+
+    float spread = processed.spreadAt(i);
+
+    // Use these calculated values for further processing.
+}
+```
+
+This is useful when another module needs to consume the calculated metrics individually.
+
+### 9.3 Accessing Result Memory Directly
+
+For components that can work directly with contiguous memory:
+
+```java
+MemorySegment midPriceMemory =
+        processed.midPrices();
+
+MemorySegment spreadMemory =
+        processed.spreads();
+
+long count = processed.elementCount();
+```
+
+These methods provide read-only MemorySegment views containing the calculated results.
+
+The output Arena must remain open while these views are being accessed.
+
+---
+
+## 10. Passing Results to Other Application Components
+
+The processing architecture is designed to allow other modules to consume calculated values without depending on the internal implementation of the Vector API processor.
+
+The `ProcessedDataConsumer` interface provides a simple integration contract.
+
+```java
+public interface ProcessedDataConsumer {
+
+    void consume(ProcessedData data);
+
+}
+```
+
+A downstream component can implement this interface and access the calculated values.
+
+Example:
+
+```java
+public class ExampleMetricsConsumer
+        implements ProcessedDataConsumer {
 
     @Override
-    public void close() {
+    public void consume(ProcessedData data) {
 
-        // Releases the native library lookup lifetime.
-        // This does not close the market-data storage Arena.
-        libraryArena.close();
-    }
-}
-```
+        for (long i = 0; i < data.elementCount(); i++) {
 
-### FFM type mapping
+            float midPrice = data.midPriceAt(i);
 
-| Native Function Type | Java FFM Layout | Java Carrier |
-|---|---|---|
-| `const float* bids` | `ADDRESS` | `MemorySegment` |
-| `int64_t count` | `JAVA_LONG` | `long` |
-| `double` return value | `JAVA_DOUBLE` | `double` |
+            float spread = data.spreadAt(i);
 
-The C function signature and Java `FunctionDescriptor` must match.
-
-Incorrect native signatures or invalid pointers can crash the JVM or corrupt memory. Treat native calls as an unsafe boundary and validate all lengths and lifetimes before calling them.
-
----
-
-## 8. Pass MarketDataBatch to the native bridge
-
-The following example uses the current storage interface:
-
-- `readContiguousBatch(...)`
-- `batch.bidPrices()`
-- `batch.elementCount()`
-
-Create a separate class:
-
-`NativeBatchProcessor.java`
-
-```java
-import java.util.Optional;
-
-import nativebridge.NativeMathBridge;
-import storage.numeric.MarketDataBatch;
-import storage.numeric.OffHeapFloatStorage;
-
-public final class NativeBatchProcessor {
-
-    private NativeBatchProcessor() {
-    }
-
-    public static void processOneBatch(
-            OffHeapFloatStorage storage,
-            NativeMathBridge nativeMath,
-            long firstSequence,
-            long maxElements
-    ) throws Throwable {
-
-        Optional<MarketDataBatch> result =
-            storage.readContiguousBatch(
-                firstSequence,
-                maxElements
-            );
-
-        if (result.isEmpty()) {
-
-            System.out.println(
-                "No market-data batch is available."
-            );
-
-            return;
+            // Perform further calculations here.
         }
-
-        MarketDataBatch batch = result.get();
-
-        double averageBid =
-            nativeMath.calculateAverageBid(
-                batch.bidPrices(),
-                batch.elementCount()
-            );
-
-        System.out.println(
-            "First sequence: " + batch.firstSequence()
-        );
-
-        System.out.println(
-            "Processed observations: " + batch.elementCount()
-        );
-
-        System.out.println(
-            "Average bid: " + averageBid
-        );
     }
 }
 ```
 
-Create one `NativeMathBridge` for the processing session and reuse it for multiple batches. Do not load and unload the native library for every batch.
+The receiving component can use these values for further numerical processing, statistical analysis, simulation inputs, pricing or other domain-specific calculations.
 
-### Keep the allocator alive during processing
+The interface does not prescribe which downstream algorithm must consume the data.
 
-The native library and the off-heap storage have separate lifetimes.
-
-The following is a lifecycle illustration:
+### Connecting the Service and Consumer
 
 ```java
-OffHeapMemoryAllocation allocation =
-    new OffHeapMemoryAllocation();
+ProcessedData processed =
+        vectorDataService.processBatch(0, 1024);
 
-try (
-    NativeMathBridge nativeMath =
-        new NativeMathBridge(
-            Path.of("native", "libnative_math.so")
-        )
-) {
+ProcessedDataConsumer consumer =
+        new ExampleMetricsConsumer();
 
-    allocation.allocateMemory();
-
-    OffHeapFloatStorage storage =
-        new OffHeapFloatStorage(
-            allocation.getAllocatedSegment(),
-            4096
-        );
-
-    /*
-     * Keep this scope alive while:
-     * 1. Market data is being inserted.
-     * 2. Batches are being retrieved.
-     * 3. Native functions are processing the batches.
-     *
-     * Invoke NativeBatchProcessor.processOneBatch(...)
-     * whenever a batch is ready.
-     */
-
-} finally {
-
-    // Close storage only after native processing has stopped.
-    allocation.close();
-}
+consumer.consume(processed);
 ```
 
-This example uses the Linux library filename. Substitute the `.dll` or `.dylib` filename on Windows or macOS.
-
-The constructor, package imports and allocation lifecycle must match the current project source.
-
-If the application already creates the allocator and storage elsewhere, reuse those objects rather than creating another allocation.
+This approach keeps the processing layer independent and allows additional modules to use the same processed-data interface.
 
 ---
 
-## 9. Extending the native function to all five regions
+## 11. Extending the Processing Layer
 
-After the single-region proof of concept works, the C/C++ function can accept all five memory regions.
+The current implementation exposes mid-prices and spreads.
 
-```c
-#include <stdint.h>
+The same architecture can be extended to calculate additional metrics.
 
-void process_market_data(
-    const int64_t* timestamps,
-    const float* bids,
-    const float* asks,
-    const int64_t* bid_quantities,
-    const int64_t* ask_quantities,
-    int64_t count
-);
-```
+Possible extensions include:
 
-The corresponding Java descriptor contains five pointer arguments and one 64-bit count argument.
+- Price returns.
+- Minimum and maximum prices.
+- Average prices.
+- Volatility-related metrics.
+- Other numerical calculations required by downstream modules.
 
-```java
-FunctionDescriptor.ofVoid(
-    ADDRESS,
-    ADDRESS,
-    ADDRESS,
-    ADDRESS,
-    ADDRESS,
-    JAVA_LONG
-);
-```
+The recommended implementation flow is:
 
-The method-handle invocation passes the five corresponding batch segments followed by the observation count:
+1. Retrieve the required raw values using `MarketDataBatch`.
+2. Implement the numerical calculation in `VectorProcessor`.
+3. Store the calculated values in separate output memory.
+4. Expose the results through `ProcessedData` or another appropriate result type.
+5. Allow downstream components to retrieve and consume the calculated metrics.
 
-```java
-processMarketDataHandle.invokeExact(
-    batch.timestamps(),
-    batch.bidPrices(),
-    batch.askPrices(),
-    batch.bidQuantities(),
-    batch.askQuantities(),
-    batch.elementCount()
-);
-```
-
-The actual method handle must be created using this descriptor and the exported native symbol.
-
-Validate the byte size of every region, not only the bid-price region.
+New result accessors should only be introduced when the corresponding calculation and output storage have actually been implemented.
 
 ---
 
-## 10. Memory lifetime, ownership and thread safety
+## 12. Memory Lifetime and Safe Access
 
-These rules are essential for safe native access.
+MemorySegment views are not independent copies of the original data.
 
-### Keep the storage Arena alive
+### Raw Input Memory
 
-Every batch segment is backed by the allocator's native memory.
+- The storage Arena must remain open while input data is being accessed.
+- A batch view does not reserve its ring-buffer positions.
+- A producer can overwrite a physical slot after the storage reaches capacity.
+- Appropriate producer-consumer coordination will be needed before concurrent processing is introduced.
 
-The allocator's Arena must remain open for the complete duration of the native call.
+### Processed Output Memory
 
-Do not close the storage allocator immediately after generating dummy observations.
+- The output Arena must remain open while consumers access ProcessedData.
+- Processed results are stored separately from the original market-data regions.
+- Closing the output Arena invalidates its associated result views.
 
-The intended lifecycle is:
+### Thread Safety
 
-```text
-Create OffHeapMemoryAllocation
-              |
-              v
-Allocate native MemorySegment
-              |
-              v
-Create OffHeapFloatStorage
-              |
-              v
-Generate / ingest market data
-              |
-              v
-Read a contiguous MarketDataBatch
-              |
-              v
-Call native C/C++ function synchronously
-              |
-              v
-Repeat until developer requests shutdown
-              |
-              v
-Close the storage allocation's Arena
-```
+`Arena.ofShared()` allows cross-thread memory access, but does not automatically make the ring-buffer implementation thread-safe.
 
-### Java owns the allocation
-
-The native function receives a borrowed pointer.
-
-It must not call `free()`, `delete`, or otherwise release memory allocated and owned by Java's Arena.
-
-The Java allocator remains responsible for releasing the allocation.
-
-The native function must not retain the pointer after the downcall returns unless a separate lifetime and ownership protocol is implemented.
-
-Never cache the pointer and use it after the Java Arena has been closed.
-
-### Batch views are borrowed views, not snapshots
-
-A `MarketDataBatch` refers to slots inside the ring buffer.
-
-It does not reserve those slots or prevent them from being overwritten.
-
-If the producer reuses those slots, an earlier batch view can observe changed values.
-
-For the current single-threaded session, finish processing the batch before issuing another operation that can overwrite its slots.
-
-Before introducing an independent producer and consumer, implement a safe slot-ownership or producer/consumer coordination protocol.
-
-### Current confined-Arena limitation
-
-The current allocator uses:
-
-```java
-Arena.ofConfined()
-```
-
-This is intended for access from its owner thread.
-
-A synchronous native downcall made from that same Java thread is compatible with the current design.
-
-A confined Arena does not support handing its segment to an unrelated Java thread.
-
-Moving to:
-
-```java
-Arena.ofShared()
-```
-
-may allow multiple Java threads to access the segment, but it does **not** automatically make ring-buffer reads and writes race-free.
-
-Sequence coordination, slot ownership, locks or another suitable producer/consumer protocol are still required.
-
-### Read-only Java views and native writes
-
-`MarketDataBatch` exposes read-only Java views to discourage Java callers from modifying data through the batch.
-
-However, a Java read-only view does not provide hardware memory protection against native code.
-
-The C/C++ interface should use `const` pointers for read-only inputs and must not write to those regions.
+A future concurrent producer-consumer pipeline should coordinate reads and writes using sequence tracking, slot ownership, locks or another suitable synchronization mechanism.
 
 ---
 
-## 11. Enable native access when running Java
+## 13. Possible Native C/C++ Integration
 
-The FFM library lookup and downcall operations use restricted native interoperation APIs.
+The Java FFM API also provides the ability to access native functions and pass memory segments to native code.
 
-When running on the class path, enable native access for the unnamed module:
+For a future native integration, the following batch accessors could be relevant:
 
-```bash
-java --enable-native-access=ALL-UNNAMED -cp target/classes app.PricingEngine
+```java
+batch.bidPrices();
+
+batch.askPrices();
+
+batch.timestamps();
+
+batch.bidQuantities();
+
+batch.askQuantities();
+
+batch.elementCount();
 ```
 
-In IntelliJ IDEA, add this to the Run Configuration's **VM options**:
+A Java FFM bridge can use:
 
-```text
---enable-native-access=ALL-UNNAMED
-```
+- `Linker`
+- `SymbolLookup`
+- `FunctionDescriptor`
+- Downcall `MethodHandle`
 
-Use the correct main class for the program being run.
+These APIs can be used to invoke native functions with compatible signatures.
 
-For named Java modules, enable native access for the module that calls the restricted APIs instead.
+The native code must respect the lifetime and ownership of Java-managed memory. It must not free the memory or retain its address beyond the permitted lifetime.
 
-The FFM API is finalized in Java 22 and later. This Java 25 FFM example does not require `--enable-preview` for the FFM API.
+This is a possible future extension. The current Java Vector API processing path is separate from native C/C++ execution.
 
 ---
 
-## 12. Validation and performance plan
+## 14. Current Implementation Status
 
-Before connecting the complete mathematical engine, validate the native boundary with deterministic data.
-
-1. Insert known observations into `OffHeapFloatStorage`.
-2. Obtain a batch using `readContiguousBatch(firstSequence, maxElements)`.
-3. Calculate the average bid in Java using a scalar loop over the batch.
-4. Calculate the average bid through the native C function using `batch.bidPrices()`.
-5. Compare both results using an explicitly selected floating-point tolerance.
-6. Repeat with different batch sizes and after ring-buffer wraparound.
-7. Extend the native function to all five regions only after the first integration test succeeds.
-
-### Performance comparison
-
-Compare equivalent workloads:
-
-- Java scalar implementation.
-- Java Vector API implementation.
-- Native C implementation.
-- Native C++ implementation, if a separate C++ implementation is being evaluated.
-
-Record the following information:
-
-| Metric | Description |
+| Component / Feature | Status |
 |---|---|
-| JDK | Java version used |
-| Compiler | C/C++ compiler and optimization flags |
-| CPU | Processor model |
-| Operating System | OS and architecture |
-| Dataset Size | Number of observations |
-| Warm-up Iterations | Number of preliminary runs |
-| Measurement Iterations | Number of recorded runs |
-| Throughput | Observations processed per second |
-| Latency | Time required per operation |
-
-State whether data generation is included in the measurements.
-
-Do not compare a Java run that includes dummy-data generation against a native run that only calculates over pre-existing data.
-
----
-
-## 13. Suggested project structure
-
-```text
-OffHeapEngine/
-│
-├── docs/
-│   └── native-memory-access.md
-│
-├── native/
-│   └── native_math.c
-│
-└── src/
-    ├── main/
-    │   └── java/
-    │       ├── app/
-    │       │
-    │       ├── memory/
-    │       │   ├── MemorySizeSelector.java
-    │       │   └── OffHeapMemoryAllocation.java
-    │       │
-    │       ├── nativebridge/
-    │       │   └── NativeMathBridge.java
-    │       │
-    │       └── storage/
-    │           └── numeric/
-    │               ├── OffHeapFloatStorage.java
-    │               ├── StoredMarketData.java
-    │               └── MarketDataBatch.java
-    │
-    └── test/
-        └── java/
-            ├── testdata/
-            │   └── DummyMarketDataGenerator.java
-            │
-            └── validation/
-                ├── FloatStorageValidation.java
-                └── FloatStorageSession.java
-```
-
-`NativeMathBridge.java` is the next integration component.
-
-The exact package declarations and folder capitalization must remain consistent with the existing source files.
-
-The native library binary is generally a build output. Commit the C/C++ source and build instructions so contributors can reproduce the library for their platform.
+| FFM-based off-heap allocation | Implemented |
+| Arena-based memory lifecycle | Implemented |
+| SoA storage layout | Implemented |
+| Timestamp, bid, ask and quantity storage | Implemented |
+| Sequence-based data access | Implemented |
+| Timestamp-based lookup | Implemented |
+| Contiguous batch access | Implemented |
+| Read-only MemorySegment batch views | Implemented |
+| Java Vector API processing layer | Implemented in current design |
+| Mid-price calculation | Implemented in current design |
+| Spread calculation | Implemented in current design |
+| ProcessedData result interface | Implemented |
+| VectorDataService access interface | Implemented |
+| ProcessedDataConsumer interface | Defined |
+| Native C/C++ integration | Future extension |
+| Coordinated concurrent producer-consumer access | Future work |
+| Additional numerical metrics | Future extension |
 
 ---
 
-## 14. Current implementation status
+## 15. Quick Method Reference
 
-| Component | Status |
-|---|---|
-| Native allocation managed by Java Arena | Implemented |
-| SoA timestamp, price and quantity regions | Implemented |
-| Single-record Java reads | Implemented |
-| Sequence-based Java reads | Implemented |
-| Contiguous batch views | Implemented |
-| Native C/C++ example source | Documented as a proof of concept |
-| `NativeMathBridge` integrated into project | Planned |
-| Native processing of all five regions | Planned |
-| Concurrent ingestion and native consumption | Not implemented |
-| Scalar / Vector API / native performance comparison | Planned |
-
-### Recommended next milestone
-
-Build the small average-bid C library and implement `NativeMathBridge`.
-
-Call the native function synchronously using:
+### Raw Off-Heap Storage
 
 ```java
-batch.bidPrices()
+storage.read(logicalIndex);
+
+storage.readBySequence(sequence);
+
+storage.findByTimestamp(timestamp);
+
+storage.readContiguousBatch(firstSequence, maxElements);
+
+storage.getBidPricesView();
+
+storage.getAskPricesView();
 ```
 
-and:
+### MarketDataBatch Access
 
 ```java
-batch.elementCount()
+batch.firstSequence();
+
+batch.elementCount();
+
+batch.timestampAt(index);
+
+batch.bidAt(index);
+
+batch.askAt(index);
+
+batch.bidQtyAt(index);
+
+batch.askQtyAt(index);
 ```
 
-Keep the storage Arena open throughout the native call.
+### Direct Batch Memory Access
 
-Compare the native result with a Java scalar calculation using the same input data.
+```java
+batch.timestamps();
 
-Once the pointer hand-off is validated, extend the bridge to all five memory regions and integrate the teammate's mathematical processing engine.
+batch.bidPrices();
+
+batch.askPrices();
+
+batch.bidQuantities();
+
+batch.askQuantities();
+```
+
+### Vector API Processing
+
+```java
+ProcessedData processed =
+        vectorDataService.processBatch(firstSequence, batchSize);
+```
+
+### Processed Result Access
+
+```java
+processed.firstSequence();
+
+processed.elementCount();
+
+processed.midPriceAt(index);
+
+processed.spreadAt(index);
+
+processed.midPrices();
+
+processed.spreads();
+```
+
+### Downstream Integration
+
+```java
+consumer.consume(processed);
+```
+
+These methods provide the main access path from raw off-heap market data to calculated metrics and onward to other application components.
 
 ---
 
@@ -869,7 +686,5 @@ Once the pointer hand-off is validated, extend the bridge to all five memory reg
 
 - [Java 25 MemorySegment API](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/MemorySegment.html)
 - [Java 25 Arena API](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html)
-- [Java 25 Linker API](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Linker.html)
-- [Java 25 SymbolLookup API](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/SymbolLookup.html)
-- [Java 25: Memory Segments and Arenas](https://docs.oracle.com/en/java/javase/25/core/memory-segments-and-arenas.html)
-- [Java 25: Restricted Methods and Native Access](https://docs.oracle.com/en/java/javase/25/core/restricted-methods.html)
+- [Java 25 Vector API](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.incubator.vector/jdk/incubator/vector/package-summary.html)
+- [Java 25 FFM API Guide](https://docs.oracle.com/en/java/javase/25/core/memory-segments-and-arenas.html)

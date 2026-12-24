@@ -173,3 +173,21 @@ Note: Latency timestamp boundaries differ slightly. The Disruptor timestamp is r
 - JVM: Java HotSpot 64-Bit Server VM 25.0.5.1
 - OS: Windows 11
 - Available processors: 12
+
+
+## Allocation Check (1,000,000 measured ticks, ZGC)
+
+| Implementation | Bytes allocated per tick | GC cycles | GC time (ms) |
+|---|---:|---:|---:|
+| Disruptor | 0.0 | 0 | 0 |
+| ArrayBlockingQueue | 62.6 | 0 | 0 |
+
+The Disruptor ring-buffer events are preallocated, resulting in almost zero
+per-tick allocation during the measured run. ArrayBlockingQueue creates
+a QueueTick object for each tick, resulting in higher allocation.
+
+Measured using JVM per-thread allocation counters and Java Flight Recorder (JFR).
+
+JFR recording: `target/allocation-check.jfr`
+
+Environment: Java 25.0.5.1, Windows 11, 12 CPUs, ZGC.

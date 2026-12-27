@@ -50,7 +50,7 @@ public class OffHeapMemoryAllocation implements AutoCloseable {
 
         long requestedBytes = decision.selectedBytes();
 
-        Arena newArena = Arena.ofConfined();
+        Arena newArena = Arena.ofShared();
 
         try {
 
@@ -65,8 +65,12 @@ public class OffHeapMemoryAllocation implements AutoCloseable {
                 );
             }
 
+
             this.arena = newArena;
             this.offHeapBlock = newBlock;
+            System.out.println("Off-heap memory allocated successfully.");
+            System.out.println("Arena Type: Shared");
+            System.out.println("Allocated Bytes: " + offHeapBlock.byteSize());
 
             System.out.println("\n========== NATIVE MEMORY ALLOCATION ==========");
 

@@ -34,12 +34,19 @@ mvn clean test
 
 ## Tests
 
-- `TickIngestionPipelineTest`
-    - Verifies tick ingestion and ordering.
-    - Verifies integration with off-heap storage.
-- `GeneratorReplayTest`
-    - Compares direct insertion with Disruptor insertion.
-    - Verifies circular storage retains the newest ticks.
+The module contains 9 automated tests across the following test classes:
+
+| Test Class | Tests | Description |
+|---|---:|---|
+| `TickIngestionPipelineTest` | 2 | Verifies tick ingestion, ordering, backpressure and circular storage behaviour. |
+| `GeneratorReplayTest` | 2 | Compares direct insertion with Disruptor insertion and verifies replay correctness. |
+| `LatencyMeasurementTest` | 1 | Measures publish-to-write latency using HdrHistogram. |
+| `ThroughputBenchmarkTest` | 1 | Benchmarks four Disruptor wait strategies. |
+| `ComparisonBenchmarkTest` | 1 | Compares Disruptor with ArrayBlockingQueue. |
+| `AllocationCheckTest` | 1 | Compares per-tick memory allocation and GC metrics. |
+| `RealAllocatorIntegrationTest` | 1 | Verifies 10,000 ticks through Module 1's real shared-memory allocator and checks read-back correctness. |
+
+**Total: 9 tests — all passing.**
 
 ## Measurements
 

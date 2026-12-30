@@ -34,7 +34,7 @@ mvn clean test
 
 ## Tests
 
-The module contains 9 automated tests across the following test classes:
+The module contains 10 automated tests:
 
 | Test Class | Tests | Description |
 |---|---:|---|
@@ -45,8 +45,32 @@ The module contains 9 automated tests across the following test classes:
 | `ComparisonBenchmarkTest` | 1 | Compares Disruptor with ArrayBlockingQueue. |
 | `AllocationCheckTest` | 1 | Compares per-tick memory allocation and GC metrics. |
 | `RealAllocatorIntegrationTest` | 1 | Verifies 10,000 ticks through Module 1's real shared-memory allocator and checks read-back correctness. |
+| `SafeReadTest` | 1 | A concurrent reader verifies bid and ask values for every slot covered by `writtenCount()` while the pipeline is running. |
 
-**Total: 9 tests — all passing.**
+**Total: 10 tests — all passing.**
+
+## Safe-read rule
+
+While the pipeline is running, the storage's own counters
+(`getTotalWritten()`, `getStoredCount()`, and `getOldestSequence()`)
+are plain fields and must not be read from another thread.
+
+A reader may read slot `i` through `getBidPricesView()` and
+`getAskPricesView()` once `pipeline.writtenCount() > i`,
+provided the storage has not wrapped (its capacity must be
+larger than the number of ticks being processed).
+
+The consumer increments the atomic `writtenCount` only after
+`insert(...)` returns. This provides the memory-ordering signal
+that allows the reader to see the completed bid and ask writes.
+
+`SafeReadTest` checks this behaviour with a concurrent reader
+processing 200,000 ticks.
+
+After the storage can wrap, or when using `readBySequence()`
+or `readContiguousBatch()`, read only after `pipeline.close()`
+has returned.
+
 
 ## Measurements
 
@@ -198,3 +222,4 @@ Measured using JVM per-thread allocation counters and Java Flight Recorder (JFR)
 JFR recording: `target/allocation-check.jfr`
 
 Environment: Java 25.0.5.1, Windows 11, 12 CPUs, ZGC.
+

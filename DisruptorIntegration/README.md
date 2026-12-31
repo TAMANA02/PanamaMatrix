@@ -223,3 +223,13 @@ JFR recording: `target/allocation-check.jfr`
 
 Environment: Java 25.0.5.1, Windows 11, 12 CPUs, ZGC.
 
+## Run the report
+Prints a throughput and latency report for one wait strategy (default: yielding, 2,000,000 ticks):
+
+    mvn compile org.codehaus.mojo:exec-maven-plugin:3.5.0:java -Dexec.mainClass=marketdata.PipelineReportRunner
+    mvn compile org.codehaus.mojo:exec-maven-plugin:3.5.0:java -Dexec.mainClass=marketdata.PipelineReportRunner -Dexec.args="5000000 busyspin"
+
+The runner executes inside Maven's JVM, so it uses Maven's JVM flags. Set `MAVEN_OPTS` to
+`-XX:+UseZGC --enable-native-access=ALL-UNNAMED` to match the test configuration. Results vary
+between runs on a laptop and are not directly comparable with the benchmark tables above.
+Supported wait strategies: `busyspin`, `yielding`, `sleeping` and `blocking`.

@@ -1,817 +1,145 @@
-# Project Panama – Off-Heap Memory Implementation and Integration Guide
 
-## 1. Purpose
+# Project Panama — Implementation Details
 
-This document explains how the different modules of the Project Panama quantitative pricing engine can access market data stored in off-heap memory.
+> Living implementation record. Update this file when code or validated behavior changes. Proposed work is kept separate from implemented work.
 
-The off-heap storage module is responsible for:
+## 1. Current implementation
 
-- Allocating and managing native memory using the Java Foreign Function and Memory (FFM) API.
-- Storing market observations in a Structure of Arrays (SoA) layout.
-- Providing methods to access individual observations and contiguous batches.
-- Exposing read-only `MemorySegment` views to other modules.
-- Providing a common data-access mechanism for Vector API processing, Monte Carlo simulation, risk calculations, and native integration.
+### Off-heap allocation and storage
 
-Other modules should access the existing storage instance instead of creating their own copies of the raw market-data storage.
+- `OffHeapMemoryAllocation` owns allocation and lifetime of the native memory.
+- `OffHeapFloatStorage` manages market observations in one `MemorySegment`, using a Structure of Arrays (SoA) layout.
+- Each observation occupies **32 bytes**:
 
----
+  | Region | Type | Bytes per observation |
+    |---|---:|---:|
+  | Timestamp | `long` | 8 |
+  | Bid price | `float` | 4 |
+  | Ask price | `float` | 4 |
+  | Bid quantity | `long` | 8 |
+  | Ask quantity | `long` | 8 |
+  | **Total** | | **32** |
 
-## 2. Off-Heap Storage Architecture
+- Storage supports individual reads, absolute-sequence reads, timestamp lookup, and contiguous batch reads.
+- Circular reuse is used after physical capacity is reached.
+- `MarketDataBatch` exposes read-only views of the five regions. It is a view of the original memory, not a snapshot; the backing slots must not be reused while a consumer is still reading them.
+- The allocation uses a shared arena for cross-thread access. A shared arena does not itself provide synchronization or prevent overwrites.
 
-The engine uses a centralized off-heap storage architecture.
+### Sequence coordination — current SPSC model
 
-```text
-              Market Data Producer
-             (Dummy / Live Feed)
-                      |
-                      v
-             OffHeapFloatStorage
-                      |
-                      v
-              Native Memory
-               MemorySegment
-                      |
-          +-----------+-----------+
-          |           |           |
-          v           v           v
-      Raw Data     Raw Batch   Vector API
-       Access       Access     Processing
-          |           |           |
-          v           v           v
-      Risk Module  Monte Carlo  ProcessedData
-          |           |           |
-          +-----------+-----------+
-                      |
-                      v
-              Quantitative Engine
-```
+`OffHeapFloatStorage` has a Single-Producer Single-Consumer (SPSC) coordination mechanism:
 
-The `OffHeapFloatStorage` class manages the raw market data, while other modules access the data through its public methods.
+- A published-sequence counter indicates which observations have been made available.
+- A consumed-sequence counter tracks the next observation not yet acknowledged by the consumer.
+- The producer publishes only after writing all fields of an observation.
+- `VarHandle` release/acquire operations provide the publication visibility ordering; compare-and-set is used for safe consumer progress updates.
+- The producer checks the unconsumed distance against capacity and rejects an insertion that would overwrite unconsumed data.
+- `advanceConsumedSequence()` validates forward-only progress and prevents acknowledgement beyond the published boundary.
+- `readBySequence()` and `readContiguousBatch()` are bounded by the available/protected sequence range.
 
-### 2.1 Memory Layout
+This is an SPSC mechanism, not a general multi-consumer registry.
 
-Each market observation occupies 32 bytes.
+### Vector API processing
 
-The storage uses a Structure of Arrays (SoA) approach.
+- `VectorDataService` connects `OffHeapFloatStorage` to `VectorProcessor`.
+- `processBatch(firstSequence, batchSize)` retrieves a batch and processes it.
+- `process(batch)` processes a batch that has already been retrieved.
+- `VectorProcessor` uses the incubating Vector API (`FloatVector` / `VectorSpecies`) to calculate:
+    - Mid-price: `(bid + ask) / 2`
+    - Spread: `ask - bid`
+- Remaining elements that do not fill a complete vector are handled by scalar processing.
+- `ProcessedData` exposes the first sequence, element count, and off-heap result segments for mid-prices and spreads.
+- Vector output uses a separate output arena. That arena must remain open while downstream code accesses the result segments.
 
-| Field | Data type | Memory per observation |
-|---|---|---:|
-| Timestamp | `long` | 8 bytes |
-| Bid price | `float` | 4 bytes |
-| Ask price | `float` | 4 bytes |
-| Bid quantity | `long` | 8 bytes |
-| Ask quantity | `long` | 8 bytes |
-| **Total** | | **32 bytes** |
+### Validation and session
 
-The data is maintained in five separate regions of one allocated `MemorySegment`.
+- `FloatStorageSession` provides interactive validation/inspection commands, including `status`, `read`, `seq`, `timestamp`, `next`, `batch`, `generate`, `vector`, and `quit`.
+- `status` reports storage and sequence information.
+- `next` reads and acknowledges the next SPSC observation.
+- `vector` acknowledges the number of observations actually processed, rather than blindly acknowledging the requested batch size.
+- Multithreaded memory allocation and access methods have been tested successfully.
+- The SPSC publication/consumption path and overwrite protection have been implemented. Do not describe this as multi-consumer validation.
 
-```text
-                 Allocated MemorySegment
-+------------------------------------------------------+
-|                                                      |
-|  Timestamps     [T0][T1][T2][T3]...                   |
-|                                                      |
-|  Bid Prices     [B0][B1][B2][B3]...                   |
-|                                                      |
-|  Ask Prices     [A0][A1][A2][A3]...                   |
-|                                                      |
-|  Bid Quantities [Q0][Q1][Q2][Q3]...                  |
-|                                                      |
-|  Ask Quantities [Q0][Q1][Q2][Q3]...                  |
-|                                                      |
-+------------------------------------------------------+
-```
+## 2. Current component responsibilities
 
-This layout allows the Vector API to process price arrays efficiently without extracting every complete observation into a Java object.
-
-### 2.2 Memory Allocation
-
-The `OffHeapMemoryAllocation` class is responsible for allocating and releasing native memory.
-
-Example:
-
-```java
-try (OffHeapMemoryAllocation allocation =
-             new OffHeapMemoryAllocation()) {
-
-    allocation.allocateMemory();
-
-    OffHeapFloatStorage storage =
-            new OffHeapFloatStorage(
-                    allocation.getAllocatedSegment()
-            );
-
-    // Use storage while allocation remains open.
-}
-```
-
-The allocation owns the memory lifetime. The storage object operates on the allocated segment.
-
-**Important:** Other modules must not close the original allocation. The component responsible for the engine lifecycle must keep it open while consumers are accessing the data.
-
----
-
-## 3. Accessing Off-Heap Data from Other Modules
-
-Other Java modules can use the existing `OffHeapFloatStorage` instance.
-
-There are three primary access approaches:
-
-1. Individual observation access.
-2. Sequence-based access.
-3. Batch-based access using `MarketDataBatch`.
-
-### 3.1 Individual Observation Access – `read()`
-
-Method:
-
-```java
-StoredMarketData read(long logicalIndex);
-```
-
-Purpose:
-
-Retrieves one observation using its logical index within the currently retained data.
-
-Example:
-
-```java
-StoredMarketData data = storage.read(100);
-
-float bid = data.bid();
-float ask = data.ask();
-
-long timestamp = data.timestamp();
-long bidQuantity = data.bidQty();
-long askQuantity = data.askQty();
-```
-
-Use cases:
-
-- Inspecting individual market observations.
-- Debugging and validation.
-- Reading selected observations for calculations.
-- Accessing data without working directly with `MemorySegment`.
-
-The logical index is relative to the currently retained observations. It is not necessarily the same as the absolute sequence number after circular reuse begins.
-
-### 3.2 Sequence-Based Access – `readBySequence()`
-
-Method:
-
-```java
-Optional<StoredMarketData> readBySequence(long sequence);
-```
-
-Purpose:
-
-Retrieves an observation using its absolute sequence number.
-
-Example:
-
-```java
-Optional<StoredMarketData> result =
-        storage.readBySequence(5000);
-
-if (result.isPresent()) {
-
-    StoredMarketData data = result.get();
-
-    float bid = data.bid();
-    float ask = data.ask();
-
-    // Perform module-specific calculations.
-}
-```
-
-Use cases:
-
-- Retrieving a particular market observation.
-- Accessing observations by their original sequence.
-- Tracking market-data progression.
-- Retrieving specific observations for risk analysis.
-
-The method returns an `Optional` because a sequence may not be available or may have been overwritten.
-
-### 3.3 Timestamp-Based Access – `findByTimestamp()`
-
-Method:
-
-```java
-Optional<StoredMarketData> findByTimestamp(long timestamp);
-```
-
-Purpose:
-
-Searches the retained observations using their timestamps.
-
-Example:
-
-```java
-Optional<StoredMarketData> result =
-        storage.findByTimestamp(timestamp);
-
-result.ifPresent(data -> {
-
-    float bid = data.bid();
-    float ask = data.ask();
-
-    // Process the retrieved observation.
-});
-```
-
-Use cases:
-
-- Finding market data for a particular timestamp.
-- Time-based financial analysis.
-- Retrieving observations associated with an event.
-
----
-
-## 4. Batch-Based Access – `readContiguousBatch()`
-
-For high-performance calculations, modules should prefer batch access rather than retrieving observations individually.
-
-Method:
-
-```java
-Optional<MarketDataBatch> readContiguousBatch(
-        long firstSequence,
-        long requestedCount
-);
-```
-
-Purpose:
-
-Retrieves a contiguous range of observations from off-heap memory.
-
-The method returns a `MarketDataBatch`, which contains read-only `MemorySegment` views of the requested market-data regions.
-
-Example:
-
-```java
-Optional<MarketDataBatch> optionalBatch =
-        storage.readContiguousBatch(0, 1000);
-
-if (optionalBatch.isPresent()) {
-
-    MarketDataBatch batch = optionalBatch.get();
-
-    System.out.println(
-            "First sequence: " + batch.firstSequence()
-    );
-
-    System.out.println(
-            "Elements: " + batch.elementCount()
-    );
-}
-```
-
-### 4.1 MarketDataBatch Structure
-
-The `MarketDataBatch` record exposes:
-
-```java
-public record MarketDataBatch(
-        long firstSequence,
-        long elementCount,
-        MemorySegment timestamps,
-        MemorySegment bidPrices,
-        MemorySegment askPrices,
-        MemorySegment bidQuantities,
-        MemorySegment askQuantities
-)
-```
-
-It provides access to all five data regions without requiring the consumer to access the original storage allocator.
-
-### 4.2 Accessing Batch Values
-
-The following methods can be used to retrieve individual values from a batch.
-
-| Method | Description |
-|---|---|
-| `firstSequence()` | First absolute sequence in the batch |
-| `elementCount()` | Number of observations in the batch |
-| `timestampAt(index)` | Timestamp at the specified index |
-| `bidAt(index)` | Bid price at the specified index |
-| `askAt(index)` | Ask price at the specified index |
-| `bidQtyAt(index)` | Bid quantity at the specified index |
-| `askQtyAt(index)` | Ask quantity at the specified index |
-
-Example:
-
-```java
-MarketDataBatch batch =
-        storage.readContiguousBatch(0, 100)
-                .orElseThrow();
-
-for (long i = 0; i < batch.elementCount(); i++) {
-
-    float bid = batch.bidAt(i);
-    float ask = batch.askAt(i);
-
-    long timestamp = batch.timestampAt(i);
-
-    // Perform calculations.
-}
-```
-
-### 4.3 Direct MemorySegment Access
-
-Modules requiring direct access to primitive data can use the segment accessors.
-
-```java
-MemorySegment bids = batch.bidPrices();
-
-MemorySegment asks = batch.askPrices();
-
-MemorySegment timestamps = batch.timestamps();
-```
-
-These views are read-only.
-
-For example, the Vector API can consume the bid and ask segments directly without first copying them into ordinary Java arrays.
-
-**Important:** A `MarketDataBatch` is a view of the original storage, not an independent snapshot. Its data can change if the circular storage overwrites the corresponding physical slots.
-
-### 4.4 Contiguous Batch Limitation
-
-The storage uses circular reuse after reaching its capacity.
-
-Therefore, one physical batch cannot necessarily cross the circular-buffer wraparound boundary.
-
-A module requesting a large sequence range must check the returned `elementCount()` and retrieve subsequent contiguous batches when necessary.
-
-Never assume that the returned batch always contains the full requested count.
-
----
-
-## 5. Storage Information and Sequence Tracking
-
-Other modules can use storage metadata to understand which observations are currently available.
-
-| Method | Purpose |
-|---|---|
-| `getTotalWritten()` | Total observations written since initialization |
-| `getStoredCount()` | Number of currently retained observations |
-| `getCapacity()` | Maximum physical observation capacity |
-| `getOldestSequence()` | Oldest retained absolute sequence |
-| `getNewestSequence()` | Newest retained absolute sequence |
-
-Example:
-
-```java
-long oldest = storage.getOldestSequence();
-
-long newest = storage.getNewestSequence();
-
-long retained = storage.getStoredCount();
-
-System.out.println("Oldest: " + oldest);
-System.out.println("Newest: " + newest);
-System.out.println("Retained: " + retained);
-```
-
-These methods help consumers determine which sequence ranges are currently available before requesting data.
-
-The storage also exposes operational information through methods such as:
-
-```java
-storage.getAllocatedBytes();
-
-storage.getMemoryUtilization();
-
-storage.getRemainingCapacity();
-
-storage.getStorageState();
-```
-
-These can be used by monitoring and benchmarking components.
-
----
-
-## 6. Accessing Vector API Processing
-
-The Vector API module provides an additional processing layer over the raw off-heap market data.
-
-Instead of every module implementing its own SIMD calculations, consumers can use `VectorDataService`.
-
-### 6.1 VectorDataService
-
-Constructor:
-
-```java
-VectorDataService(
-        OffHeapFloatStorage storage,
-        Arena outputArena
-);
-```
-
-The service uses the existing storage instance and a separate arena for calculated output.
-
-Main method:
-
-```java
-ProcessedData processBatch(
-        long firstSequence,
-        long batchSize
-);
-```
-
-Purpose:
-
-1. Retrieves the requested raw market-data batch.
-2. Passes the batch to `VectorProcessor`.
-3. Calculates mid-prices and spreads.
-4. Returns the results through `ProcessedData`.
-
-Example:
-
-```java
-VectorDataService vectorService =
-        new VectorDataService(storage, outputArena);
-
-ProcessedData result =
-        vectorService.processBatch(0, 1000);
-```
-
-### 6.2 Vector Processing Calculations
-
-The current Vector API implementation calculates two metrics.
-
-**Mid-price:**
-
-\[
-MidPrice = \frac{Bid + Ask}{2}
-\]
-
-**Spread:**
-
-\[
-Spread = Ask - Bid
-\]
-
-The implementation uses `FloatVector` and `VectorSpecies` to process multiple floating-point values in a vector operation.
-
-Remaining elements that do not fill a complete vector are handled through scalar processing.
-
-### 6.3 ProcessedData
-
-The result is returned using:
-
-```java
-public record ProcessedData(
-        long firstSequence,
-        long elementCount,
-        MemorySegment midPrices,
-        MemorySegment spreads
-)
-```
-
-Available access methods:
-
-| Method | Description |
-|---|---|
-| `firstSequence()` | First sequence represented by the result |
-| `elementCount()` | Number of processed observations |
-| `midPrices()` | Read-only mid-price memory segment |
-| `spreads()` | Read-only spread memory segment |
-| `midPriceAt(index)` | Retrieves one calculated mid-price |
-| `spreadAt(index)` | Retrieves one calculated spread |
-
-Example:
-
-```java
-ProcessedData result =
-        vectorService.processBatch(0, 1000);
-
-for (long i = 0; i < result.elementCount(); i++) {
-
-    float midPrice = result.midPriceAt(i);
-
-    float spread = result.spreadAt(i);
-
-    // Pass calculated values to another module.
-}
-```
-
-### 6.4 Processing an Existing MarketDataBatch
-
-If a module has already retrieved a batch, it can use the service's batch-processing method instead of requesting the data again.
-
-```java
-MarketDataBatch batch =
-        storage.readContiguousBatch(0, 1000)
-                .orElseThrow();
-
-ProcessedData result =
-        vectorService.process(batch);
-```
-
-This avoids retrieving the same batch twice.
-
----
-
-## 7. Integration Examples for Other Modules
-
-### 7.1 Monte Carlo Module
-
-The Monte Carlo module can consume processed mid-prices and spreads without implementing the Vector API calculations again.
-
-```java
-public class MonteCarloModule {
-
-    private final VectorDataService vectorService;
-
-    public MonteCarloModule(
-            VectorDataService vectorService
-    ) {
-        this.vectorService = vectorService;
-    }
-
-    public void processMarketData(
-            long firstSequence,
-            long count
-    ) {
-
-        ProcessedData data =
-                vectorService.processBatch(
-                        firstSequence,
-                        count
-                );
-
-        for (long i = 0; i < data.elementCount(); i++) {
-
-            float midPrice = data.midPriceAt(i);
-
-            float spread = data.spreadAt(i);
-
-            // Use these values in Monte Carlo calculations.
-        }
-    }
-}
-```
-
-### 7.2 Risk Calculation Module
-
-A risk module can retrieve raw market observations directly.
-
-```java
-public class RiskModule {
-
-    private final OffHeapFloatStorage storage;
-
-    public RiskModule(OffHeapFloatStorage storage) {
-        this.storage = storage;
-    }
-
-    public void inspectMarketData(long sequence) {
-
-        storage.readBySequence(sequence)
-                .ifPresent(data -> {
-
-                    float bid = data.bid();
-
-                    float ask = data.ask();
-
-                    long timestamp = data.timestamp();
-
-                    // Perform risk-related calculations.
-                });
-    }
-}
-```
-
-### 7.3 Other Processing Modules
-
-A module that needs a large set of raw observations should use `readContiguousBatch()`.
-
-A module that only needs a calculated mid-price should use `VectorDataService`.
-
-This keeps raw-data access and calculation responsibilities separate.
-
----
-
-## 8. Memory Management and Lifetime Rules
-
-Correct memory management is important because the engine uses off-heap native memory.
-
-### 8.1 Original Storage Memory
-
-The `OffHeapMemoryAllocation` instance owns the original market-data memory.
-
-The allocation must remain open while:
-
-- `OffHeapFloatStorage` is being used.
-- `MarketDataBatch` views are being accessed.
-- Any consumer is reading the underlying market data.
-
-Do not close the original allocation from an individual consumer module.
-
-### 8.2 Vector Output Memory
-
-The `VectorDataService` uses a separate output arena.
-
-Example:
-
-```java
-try (Arena outputArena = Arena.ofShared()) {
-
-    VectorDataService vectorService =
-            new VectorDataService(storage, outputArena);
-
-    ProcessedData result =
-            vectorService.processBatch(0, 1000);
-
-    // Consume results while the arena remains open.
-}
-```
-
-The output arena must remain open while downstream modules use the `ProcessedData` segments.
-
-The current implementation allocates output memory for each processing request. A long-running engine should eventually introduce bounded output-buffer reuse or an explicit result-lifetime strategy.
-
-### 8.3 Shared Arena and Multithreading
-
-The storage uses a shared arena to support access from multiple threads.
-
-However, a shared arena only allows cross-thread access. It does not automatically provide:
-
-- Thread synchronization.
-- Protection against simultaneous writes and reads.
-- Protection against circular-buffer overwrites.
-- Producer-consumer coordination.
-
-Before enabling continuous concurrent ingestion, the engine must implement sequence publication and consumer coordination or another suitable protection mechanism.
-
----
-
-## 9. Integration Guidelines
-
-All modules should follow these guidelines.
-
-1. Reuse the existing `OffHeapFloatStorage` instance.
-2. Do not allocate another copy of the complete raw market-data dataset.
-3. Use `read()` for individual logical-index access.
-4. Use `readBySequence()` for absolute sequence-based access.
-5. Use `findByTimestamp()` for timestamp-based lookup.
-6. Use `readContiguousBatch()` for high-volume raw-data processing.
-7. Use `VectorDataService.processBatch()` when calculated mid-prices and spreads are required.
-8. Use `VectorDataService.process()` when a `MarketDataBatch` is already available.
-9. Use `ProcessedData` to consume Vector API outputs.
-10. Check actual returned batch sizes rather than assuming the requested count was retrieved.
-11. Never close the original storage allocation from a consumer module.
-12. Ensure that memory views are not accessed after their owning arena has closed.
-13. Coordinate concurrent access before enabling producer-consumer processing.
-
----
-
-## 10. Native C/C++ Integration
-
-Java modules can directly access `MemorySegment` objects through the Java FFM API.
-
-Native C/C++ modules cannot directly use Java objects such as:
-
-- `OffHeapFloatStorage`
-- `MarketDataBatch`
-- `ProcessedData`
-- `VectorDataService`
-
-Native integration requires a suitable boundary using the FFM API, such as native function calls and carefully managed native memory addresses.
-
-The native module must receive valid addresses, lengths, layouts, and lifetime guarantees.
-
-It must not assume that a Java object reference is equivalent to a native pointer.
-
----
-
-## 11. Current Implementation Status
-
-| Component | Responsibility | Status |
+| Component | Responsibility | Current state |
 |---|---|---|
-| `OffHeapMemoryAllocation` | Native memory allocation and lifetime | Implemented |
-| `OffHeapFloatStorage` | Raw off-heap storage and access | Implemented |
-| `MarketDataBatch` | Read-only batch interface | Implemented |
-| `StoredMarketData` | Individual observation representation | Implemented |
-| `DummyMarketDataGenerator` | Generates test observations | Implemented |
+| `OffHeapMemoryAllocation` | Allocate, expose, and own the native-memory lifetime | Implemented |
+| `OffHeapFloatStorage` | SoA storage, sequence access, batch access, SPSC coordination | Implemented |
+| `StoredMarketData` | Represent one retrieved observation | Implemented |
+| `MarketDataBatch` | Read-only views over a contiguous raw-data range | Implemented |
+| `DummyMarketDataGenerator` | Generate observations for testing | Implemented |
 | `VectorProcessor` | SIMD mid-price and spread calculations | Implemented |
-| `VectorDataService` | Connects storage and Vector API processing | Implemented |
-| `ProcessedData` | Exposes calculated output | Implemented |
-| `FloatStorageSession` | Interactive testing and validation | Integration testing |
+| `VectorDataService` | Retrieve raw batches and invoke vector processing | Implemented |
+| `ProcessedData` | Expose calculated result segments and sequence metadata | Implemented |
+| `FloatStorageSession` | Interactive validation and inspection | Implemented |
+| Disruptor/feed adapter | Receive and dispatch incoming market data | External/team-owned; integration not yet established here |
+| Native C/C++ consumer | Consume memory through an FFM/native boundary | Interface requirements documented; end-to-end integration not confirmed |
 
+## 3. Data access and lifetime contract
 
-The implementation currently supports raw market-data access and Vector API calculations for mid-price and spread.
+- Reuse the existing `OffHeapFloatStorage` instance; consumers should not allocate duplicate copies of the raw dataset.
+- Use `read()` for a retained logical index, `readBySequence()` for an absolute sequence, and `findByTimestamp()` for timestamp lookup.
+- Use `readContiguousBatch()` for high-volume raw-data access. A returned batch may contain fewer observations than requested, especially near the circular-buffer boundary.
+- A batch cannot be treated as an immutable snapshot. Its read-only views prevent writes through those views, but do not prevent the producer from reusing the underlying slots.
+- The engine/lifecycle owner closes the original allocation only after all consumers have stopped using it.
+- The owner of the Vector output arena keeps it open until all downstream users have finished with the corresponding `ProcessedData`.
+- Native code cannot consume Java object references as native pointers. Native integration needs a defined FFM boundary, valid addresses/layouts/lengths, and explicit lifetime guarantees.
 
-Additional financial calculations, such as Delta, Gamma, Vega, Theta, and Monte Carlo simulation, can be developed as separate processing modules using the established data-access contracts.
+## 4. Completed and validated work
 
----
-## Latest Implementation Update – SPSC Producer-Consumer Coordination
+1. Native-memory allocation and SoA storage for 32-byte observations.
+2. Individual, sequence-based, timestamp-based, and contiguous-batch access.
+3. Read-only `MarketDataBatch` views for downstream Java processing.
+4. Circular storage reuse and sequence metadata.
+5. SPSC publication and acknowledgement using `VarHandle` ordering.
+6. SPSC overwrite protection when observations remain unconsumed.
+7. Vector API mid-price and spread processing, including scalar tail handling.
+8. `ProcessedData` output contract and session integration.
+9. Multithreaded memory allocation and access-method testing.
 
-### 1. Introduction
+## 5. Current limitations and work not yet implemented
 
-The off-heap storage module has been extended with a Single-Producer Single-Consumer (SPSC) coordination mechanism. The primary objective is to prevent the producer from overwriting market-data observations while the consumer is still accessing or processing them.
+### Multiple independent consumers
 
-### 2. Published and Consumed Sequence Tracking
+- The current sequence gate is SPSC: it tracks one consumer's progress.
+- It does not yet register multiple consumers with independent sequence positions.
+- It does not yet calculate the safe reuse point from the slowest active consumer.
+- Deregistration and handling of a consumer that stops or fails are not yet established.
 
-Two sequence counters have been introduced in `OffHeapFloatStorage`:
+### Parallel Vector API workers
 
-- **Published Sequence:** Represents the next sequence number that has not yet been published to the consumer.
-- **Consumed Sequence:** Represents the next sequence number that the consumer has not yet finished processing.
+- Independent worker cursors alone do not allocate distinct, non-overlapping work.
+- There is no confirmed range dispatcher that assigns sequence ranges to workers.
+- There is no completed in-flight/completed-range tracker for out-of-order worker completion.
+- There is no coordinator that acknowledges a range only after its processing has completed successfully.
+- Parallel workers performing multiple calculations per range are a planned extension, not part of the current validated SPSC implementation.
 
-The producer updates the published sequence only after successfully writing all five market-data fields into off-heap memory.
+### Continuous producer integration
 
-The consumer advances the consumed sequence after completing its processing operation.
+- The storage exposes an insertion path that an external producer can call for each observation.
+- The engine is a storage layer; it is not itself a market-feed adapter.
+- The external Disruptor-like pipeline is owned by another team member. End-to-end feed-to-storage integration is not confirmed complete.
+- The current SPSC full-capacity behavior rejects an insertion rather than providing a complete multi-consumer backpressure policy.
+- A read-only batch view alone does not protect data from overwrite; retention coordination must be extended before concurrent multi-consumer processing.
 
-### 3. VarHandle-Based Synchronization
+### Native integration and output lifecycle
 
-Java `VarHandle` operations are used to coordinate access to the sequence counters.
+- The native access contract is documented, but a complete native C/C++ consumer path is not confirmed.
+- Vector results currently use output-arena allocations. A bounded reuse/reclamation strategy for long-running processing is still needed.
 
-- `setRelease()` publishes newly written market data.
-- `getAcquire()` ensures that the consumer observes published data.
-- `compareAndSet()` supports safe advancement of the consumed sequence.
+## 6. Next implementation steps
 
-This establishes the required memory visibility between the producer and consumer threads.
+1. **Generalize consumer tracking:** introduce consumer registration, unique consumer IDs, independent acknowledged sequences, and deregistration.
+2. **Protect retention for all consumers:** allow slot reuse only when every active consumer has advanced beyond the data occupying that slot. Define behavior for stalled or failed consumers.
+3. **Add range assignment for Vector API workers:** assign non-overlapping sequence ranges as workers become available; track assigned, in-flight, and completed ranges.
+4. **Coordinate completion and acknowledgement:** acknowledge only successfully completed ranges, while handling out-of-order completion without advancing past unfinished work.
+5. **Integrate the external producer:** connect the Disruptor/event handler to the storage insertion API and define what happens when storage has no reusable capacity.
+6. **Stress-test the concurrent pipeline:** test slow consumers, capacity saturation, wraparound, worker failure, interruption, shutdown, and concurrent reads/writes.
+7. **Benchmark before optimizing:** compare the current single-worker SIMD path with parallel SIMD workers and measure throughput, latency, and memory overhead.
+8. **Complete native integration and output-memory lifecycle:** validate the native boundary and introduce bounded output-buffer reuse or explicit result reclamation.
 
-### 4. Circular Buffer Overwrite Protection
+## 7. Important implementation boundary
 
-Previously, the circular storage mechanism could reuse an existing memory slot after reaching physical capacity.
+The off-heap module owns native-memory allocation/lifetime, raw-data layout, storage access, sequence coordination, and the contract that makes data available to consumers. The external feed/Disruptor, Monte Carlo calculations, and other domain-specific calculations remain separate modules. Integrate through the storage and batch/result contracts rather than duplicating those responsibilities here.
 
-With the new SPSC mechanism, the producer checks the difference between the published and consumed sequences before inserting another observation.
-
-If the number of unconsumed observations reaches the storage capacity, further insertion is rejected.
-
-This introduces a backpressure mechanism that prevents the producer from overwriting data that has not yet been consumed.
-
-### 5. Consumer Acknowledgement
-
-A new method, `advanceConsumedSequence()`, has been introduced.
-
-It updates the consumer's progress after successful processing.
-
-The method validates that the consumer sequence:
-- Does not move backwards.
-- Does not advance beyond the published sequence.
-- Advances only through available observations.
-
-The producer can reuse previously occupied slots only after the consumer has acknowledged the corresponding observations.
-
-### 6. Read and Batch Access Updates
-
-The existing `readBySequence()` and `readContiguousBatch()` methods have been updated to consider the published and consumed sequence boundaries.
-
-The consumer can access only published observations that remain protected by the consumer gate.
-
-The batch retrieval mechanism continues to return read-only `MemorySegment` views.
-
-These views provide the Vector API processing module with direct access to contiguous off-heap market data without copying the original input observations.
-
-### 7. Vector API Consumer Integration
-
-The Vector API processing workflow has been updated to follow the SPSC consumption mechanism.
-
-The consumer retrieves a batch from off-heap storage and passes it to the Vector API processing service.
-
-The processing module calculates mid-price and spread values using SIMD operations.
-
-After successful processing, the session acknowledges the actual number of observations processed.
-
-The consumed sequence is calculated using the returned `ProcessedData` information rather than the originally requested batch size.
-
-This ensures that partially returned batches are acknowledged correctly.
-
-### 8. FloatStorageSession Updates
-
-The interactive `FloatStorageSession` has been updated to support the new producer-consumer sequence tracking.
-
-The `status` command displays published and consumed sequence information along with the remaining storage capacity.
-
-The `next` command reads the next unconsumed observation and acknowledges it after successful reading and display.
-
-The `vector` command processes a requested batch and advances the consumer sequence only after successful Vector API processing.
-
-The `batch`, `read`, `seq`, and `timestamp` commands remain inspection operations and do not automatically acknowledge observations.
-
-### 9. Current Implementation Status
-
-The current implementation establishes the foundation for safe single-producer, single-consumer access to off-heap market data.
-
-It introduces publication tracking, consumer acknowledgement, memory visibility coordination, and overwrite protection.
-
-The implementation currently follows an SPSC model and does not yet provide support for multiple independent producers or consumers.
-
-The next development stage will focus on validating producer-consumer coordination through multithreaded stress testing before introducing multiple Vector API processing workers.
-
----
-
-## 12. Conclusion
-
-The off-heap storage module acts as the central market-data provider for the Project Panama quantitative pricing engine.
-
-It provides a common source of raw market data through `OffHeapFloatStorage`, individual observation access, sequence-based retrieval, and contiguous `MarketDataBatch` views.
-
-The Vector API module builds on this foundation by processing the raw data and exposing calculated values through `ProcessedData`.
-
-This separation allows the other modules to reuse the same market data without duplicating the storage implementation or independently implementing the same SIMD calculations.
-
-The architecture provides a foundation for integrating Monte Carlo simulation, risk analysis, native C/C++ processing, and future real-time market-data ingestion.

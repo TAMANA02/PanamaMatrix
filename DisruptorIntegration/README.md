@@ -233,3 +233,23 @@ The runner executes inside Maven's JVM, so it uses Maven's JVM flags. Set `MAVEN
 `-XX:+UseZGC --enable-native-access=ALL-UNNAMED` to match the test configuration. Results vary
 between runs on a laptop and are not directly comparable with the benchmark tables above.
 Supported wait strategies: `busyspin`, `yielding`, `sleeping` and `blocking`.
+
+## GC pauses under a small heap
+
+Both implementations were tested with ZGC, a 128 MB maximum heap,
+and 10,000,000 measured ticks. A warm-up of 1,000,000 ticks was
+performed before JFR recording started.
+
+| Implementation | Throughput (M ticks/s) | GC cycles | Pause events | Max pause (ms) | p99 pause (ms) | Total pause (ms) | Allocation stalls |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Disruptor | 14.05 | 0 | 0 | — | — | — | 0 |
+| ArrayBlockingQueue | 5.71 | 10 | 32 | 0.028 | 0.028 | 0.504 | 0 |
+
+The Disruptor run recorded no GC cycles or pause events.
+The ArrayBlockingQueue run recorded 10 GC cycles and 32 pause events.
+
+JFR recordings:
+- `target/gc-pause-disruptor.jfr`
+- `target/gc-pause-queue.jfr`
+
+Results include Maven JVM activity and are specific to the test machine.

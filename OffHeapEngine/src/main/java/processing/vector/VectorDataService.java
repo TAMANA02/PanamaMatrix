@@ -8,6 +8,7 @@ import storage.numeric.MarketDataBatch;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.util.Optional;
+import storage.numeric.ConsumerRegistration;
 
 public class VectorDataService implements VectorProcessingService {
 
@@ -57,6 +58,44 @@ public class VectorDataService implements VectorProcessingService {
         );
     }
 
+    public Optional<ProcessedData> processNextBatch(
+            ConsumerRegistration registration,
+            long batchSize
+    ) {
+        if (registration == null || !registration.isActive()) {
+            throw new IllegalArgumentException(
+                    "Invalid consumer registration."
+            );
+        }
+
+        if (batchSize <= 0) {
+            throw new IllegalArgumentException(
+                    "Batch size must be positive."
+            );
+        }
+
+        Optional<MarketDataBatch> optionalBatch =
+                storage.readNextBatch(registration, batchSize);
+
+        if (optionalBatch.isEmpty()) {
+            return Optional.empty();
+        }
+
+        MarketDataBatch batch = optionalBatch.get();
+
+        // Process first. Do not acknowledge if processing fails.
+        ProcessedData result = process(batch);
+
+        // Exclusive end sequence: first sequence not processed.
+        long nextSequence = Math.addExact(
+                batch.firstSequence(),
+                batch.elementCount()
+        );
+
+        storage.acknowledge(registration, nextSequence);
+
+        return Optional.of(result);
+    }
     // Retrieve raw data and calculate mid-prices and spreads
     @Override
     public ProcessedData processBatch(

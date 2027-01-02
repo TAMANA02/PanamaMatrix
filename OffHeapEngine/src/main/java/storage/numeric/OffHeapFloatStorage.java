@@ -1,14 +1,16 @@
 package storage.numeric;
 
-import java.util.Optional;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
-
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Optional;
+
 import Exception.InvalidMarketDataException;
 import Exception.MemoryNotAllocatedException;
+import api.marketdata.MarketDataReader;
 
-public class OffHeapFloatStorage {
+public class OffHeapFloatStorage implements MarketDataReader {
     /*
      * One logical observation uses:
      *
@@ -41,21 +43,52 @@ public class OffHeapFloatStorage {
 
 
     private final long highWatermarkCount;
-    private StorageState storageState = StorageState.APPENDING;
+    private volatile StorageState storageState = StorageState.APPENDING;
 
     public enum StorageState {
         APPENDING,
         NEAR_CAPACITY,
         CYCLIC_REUSE
     }
+    private static final VarHandle PUBLISHED_SEQUENCE;
+    private static final VarHandle CONSUMED_SEQUENCE;
 
+    static {
+        try {
+            PUBLISHED_SEQUENCE = MethodHandles.lookup()
+                    .findVarHandle(
+                            OffHeapFloatStorage.class,
+                            "publishedSequence",
+                            long.class
+                    );
 
+            CONSUMED_SEQUENCE = MethodHandles.lookup()
+                    .findVarHandle(
+                            OffHeapFloatStorage.class,
+                            "consumedSequence",
+                            long.class
+                    );
 
-    // Current valid observations.
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    // Exclusive sequence of the next published observation.
+// Initially, no observations have been published.
+    private volatile long publishedSequence = 0;
+
+    // Exclusive sequence up to which the consumer has finished processing.
+// Initially, nothing has been consumed.
+    private volatile long consumedSequence = 0;
+
+    // These fields are maintained by the single writer.
     private long storedCount = 0;
-
-    // Total observations written since initialization.
     private long totalWritten = 0;
+
+
+
+
 
 
     // ==================================================
@@ -167,8 +200,8 @@ public class OffHeapFloatStorage {
             float bid,
             float ask,
             long bidQty,
-            long askQty) {
-
+            long askQty
+    ) {
         ensureMemoryAlive();
 
         validateMarketData(bid, ask, bidQty, askQty);
@@ -179,33 +212,23 @@ public class OffHeapFloatStorage {
             );
         }
 
-        /*
-         * APPENDING:
-         * Write into unused memory sequentially.
-         *
-         * NEAR_CAPACITY:
-         * Continue using remaining unused memory.
-         *
-         * CYCLIC_REUSE:
-         * Reuse the oldest physical slots.
-         */
+        long sequence = totalWritten;
 
-        long slot;
+        // Read the consumer's latest completed sequence.
+        long consumed = (long) CONSUMED_SEQUENCE.getAcquire(this);
 
-        if (totalWritten < capacity) {
-
-            // Sequential writing into unused memory.
-            slot = totalWritten;
-
-        } else {
-
-            // All slots have been used.
-            // Begin circular memory reuse.
-            slot = totalWritten % capacity;
+        // Prevent overwriting data still being processed.
+        if (sequence - consumed >= capacity) {
+            throw new IllegalStateException(
+                    "Off-heap buffer is full. "
+                            + "Consumer must finish processing existing data."
+            );
         }
 
-        try {
+        long slot = sequence % capacity;
 
+        try {
+            // Write all five fields first.
             timestamps.setAtIndex(
                     ValueLayout.JAVA_LONG,
                     slot,
@@ -236,7 +259,7 @@ public class OffHeapFloatStorage {
                     askQty
             );
 
-            // Update metadata after writing all five fields.
+            // Update writer-owned metadata.
             totalWritten++;
 
             if (storedCount < capacity) {
@@ -245,8 +268,13 @@ public class OffHeapFloatStorage {
 
             transitionStorageStateIfRequired();
 
-        } catch (RuntimeException e) {
+            // Publish ONLY after all five fields have been written.
+            PUBLISHED_SEQUENCE.setRelease(
+                    this,
+                    totalWritten
+            );
 
+        } catch (RuntimeException e) {
             throw new IllegalStateException(
                     "Failed to insert market data.",
                     e
@@ -326,26 +354,34 @@ public class OffHeapFloatStorage {
      * observation, not physical memory slot zero.
      */
     public StoredMarketData read(long logicalIndex) {
-
         ensureMemoryAlive();
 
-        if (logicalIndex < 0 || logicalIndex >= storedCount) {
+        long published = getPublishedSequence();
+        long consumed = getConsumedSequence();
+
+        long oldestSequence = Math.max(
+                getOldestSequence(),
+                consumed
+        );
+
+        long readableCount = published - oldestSequence;
+
+        if (logicalIndex < 0 || logicalIndex >= readableCount) {
             throw new IndexOutOfBoundsException(
-                    "Invalid logical index: " + logicalIndex
+                    "Invalid or already-consumed logical index: "
+                            + logicalIndex
             );
         }
 
         long sequence = Math.addExact(
-                getOldestSequence(),
+                oldestSequence,
                 logicalIndex
         );
 
         return readPhysicalSequence(sequence);
     }
 
-    public Optional<StoredMarketData> readBySequence(
-            long sequence) {
-
+    public Optional<StoredMarketData> readBySequence(long sequence) {
         ensureMemoryAlive();
 
         if (sequence < 0) {
@@ -354,28 +390,21 @@ public class OffHeapFloatStorage {
             );
         }
 
-        long oldestSequence = getOldestSequence();
+        long published = getPublishedSequence();
+        long consumed = getConsumedSequence();
 
-        if (sequence < oldestSequence) {
-            throw new IndexOutOfBoundsException(
-                    "Requested sequence has been overwritten. "
-                            + "Oldest available sequence: " + oldestSequence
-            );
-        }
-
-        if (sequence >= totalWritten) {
+        if (sequence >= published) {
             return Optional.empty();
         }
 
-        return Optional.of(
-                readPhysicalSequence(sequence)
-        );
-    }
+        validateReadableSequence(sequence, published, consumed);
 
+        return Optional.of(readPhysicalSequence(sequence));
+    }
     public Optional<MarketDataBatch> readContiguousBatch(
             long firstSequence,
-            long maximumElements) {
-
+            long maximumElements
+    ) {
         ensureMemoryAlive();
 
         if (firstSequence < 0) {
@@ -390,43 +419,46 @@ public class OffHeapFloatStorage {
             );
         }
 
-        long oldestSequence = getOldestSequence();
+        long published = getPublishedSequence();
+        long consumed = getConsumedSequence();
 
-        if (firstSequence < oldestSequence) {
-            throw new IndexOutOfBoundsException(
-                    "Requested batch contains overwritten data."
-            );
-        }
-
-        if (firstSequence >= totalWritten) {
+        if (firstSequence >= published) {
             return Optional.empty();
         }
+
+        validateReadableSequence(firstSequence, published, consumed);
 
         long startSlot = firstSequence % capacity;
 
         long elementsBeforeWrap = capacity - startSlot;
-
-        long availableElements = totalWritten - firstSequence;
+        long availableElements = published - firstSequence;
 
         long batchCount = Math.min(
                 maximumElements,
                 Math.min(elementsBeforeWrap, availableElements)
         );
 
-        long timestampOffset =
-                Math.multiplyExact(startSlot, Long.BYTES);
+        long timestampOffset = Math.multiplyExact(
+                startSlot,
+                Long.BYTES
+        );
 
-        long floatOffset =
-                Math.multiplyExact(startSlot, Float.BYTES);
+        long floatOffset = Math.multiplyExact(
+                startSlot,
+                Float.BYTES
+        );
 
-        long timestampBytes =
-                Math.multiplyExact(batchCount, Long.BYTES);
+        long timestampBytes = Math.multiplyExact(
+                batchCount,
+                Long.BYTES
+        );
 
-        long floatBytes =
-                Math.multiplyExact(batchCount, Float.BYTES);
+        long floatBytes = Math.multiplyExact(
+                batchCount,
+                Float.BYTES
+        );
 
         MarketDataBatch batch = new MarketDataBatch(
-
                 firstSequence,
                 batchCount,
 
@@ -469,20 +501,20 @@ public class OffHeapFloatStorage {
      * are duplicated.
      */
     public Optional<StoredMarketData> findByTimestamp(
-            long requestedTimestamp) {
-
+            long requestedTimestamp
+    ) {
         ensureMemoryAlive();
 
-        long oldestSequence = totalWritten - storedCount;
+        long published = getPublishedSequence();
 
-        for (long logicalIndex = 0;
-             logicalIndex < storedCount;
-             logicalIndex++) {
+        long oldestSequence = Math.max(
+                getOldestSequence(),
+                getConsumedSequence()
+        );
 
-            long sequence = Math.addExact(
-                    oldestSequence,
-                    logicalIndex
-            );
+        for (long sequence = oldestSequence;
+             sequence < published;
+             sequence++) {
 
             long slot = sequence % capacity;
 
@@ -492,12 +524,12 @@ public class OffHeapFloatStorage {
             );
 
             if (storedTimestamp == requestedTimestamp) {
-
-                return Optional.of(read(logicalIndex));
+                return Optional.of(
+                        readPhysicalSequence(sequence)
+                );
             }
         }
 
-        // Timestamp was not found in retained memory.
         return Optional.empty();
     }
 
@@ -566,22 +598,30 @@ public class OffHeapFloatStorage {
     }
 
     public long getStoredCount() {
-        return storedCount;
+        return Math.min(
+                getPublishedSequence(),
+                capacity
+        );
     }
 
     public long getTotalWritten() {
-        return totalWritten;
+        return getPublishedSequence();
     }
 
+
     public long getOldestSequence() {
-        return totalWritten - storedCount;
+        return Math.max(
+                0,
+                getPublishedSequence() - capacity
+        );
     }
 
     public long getNewestSequence() {
-        return storedCount == 0
-                ? -1
-                : totalWritten - 1;
+        long published = getPublishedSequence();
+
+        return published == 0 ? -1 : published - 1;
     }
+
 
     public long getAllocatedBytes() {
         ensureMemoryAlive();
@@ -593,6 +633,21 @@ public class OffHeapFloatStorage {
                 capacity,
                 BYTES_PER_TICK
         );
+    }
+    public long getRemainingCapacity() {
+        long published = getPublishedSequence();
+        long consumed = getConsumedSequence();
+
+        return capacity - (published - consumed);
+    }
+
+    public double getMemoryUtilization() {
+        return (double) getStoredCount() / capacity * 100.0;
+    }
+
+    public StorageState getStorageState() {
+        ensureMemoryAlive();
+        return storageState;
     }
 
 
@@ -626,20 +681,69 @@ public class OffHeapFloatStorage {
         ensureMemoryAlive();
         return asks.asReadOnly();
     }
-    public StorageState getStorageState() {
+
+
+    public long getPublishedSequence() {
         ensureMemoryAlive();
-        return storageState;
+
+        return (long) PUBLISHED_SEQUENCE.getAcquire(this);
     }
 
-    public long getRemainingCapacity() {
+    public long getConsumedSequence() {
         ensureMemoryAlive();
-        return capacity - storedCount;
+
+        return (long) CONSUMED_SEQUENCE.getAcquire(this);
     }
-
-    public double getMemoryUtilization() {
+    public void advanceConsumedSequence(long nextSequence) {
         ensureMemoryAlive();
 
-        return (double) storedCount / capacity * 100.0;
+        while (true) {
+            long current = (long) CONSUMED_SEQUENCE.getAcquire(this);
+
+            long published = (long) PUBLISHED_SEQUENCE.getAcquire(this);
+
+            if (nextSequence < current) {
+                throw new IllegalArgumentException(
+                        "Consumer sequence cannot move backwards."
+                );
+            }
+
+            if (nextSequence > published) {
+                throw new IllegalArgumentException(
+                        "Cannot consume unpublished observations."
+                );
+            }
+
+            if (nextSequence == current) {
+                return;
+            }
+
+            if (CONSUMED_SEQUENCE.compareAndSet(
+                    this,
+                    current,
+                    nextSequence
+            )) {
+                return;
+            }
+        }
+    }
+    private void validateReadableSequence(
+            long sequence,
+            long published,
+            long consumed
+    ) {
+        if (sequence < consumed) {
+            throw new IllegalStateException(
+                    "Sequence is no longer protected by the consumer gate: "
+                            + sequence
+            );
+        }
+
+        if (sequence >= published) {
+            throw new IllegalArgumentException(
+                    "Sequence has not been published: " + sequence
+            );
+        }
     }
 
 }

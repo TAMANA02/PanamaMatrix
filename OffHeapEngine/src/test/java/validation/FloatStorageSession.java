@@ -3,18 +3,19 @@ package validation;
 
 import memory.OffHeapMemoryAllocation;
 
+import processing.vector.ProcessedData;
+import api.processing.VectorProcessingService;
+import processing.vector.VectorDataService;
+
 import storage.numeric.OffHeapFloatStorage;
 import storage.numeric.StoredMarketData;
 import storage.numeric.MarketDataBatch;
 
-import validation.DummyMarketDataGenerator;
-
+import java.lang.foreign.Arena;
 import java.util.Optional;
 import java.util.Scanner;
 
 public class FloatStorageSession {
-
-
 
     private static final long INITIAL_OBSERVATIONS = 10000;
 
@@ -25,8 +26,8 @@ public class FloatStorageSession {
         );
 
         /*
-         * The Arena remains open for the entire interactive session.
-         * Memory is released only when this try block finishes.
+         * Keep the original allocation open throughout
+         * the complete interactive session.
          */
         try (OffHeapMemoryAllocation allocation =
                      new OffHeapMemoryAllocation()) {
@@ -38,11 +39,12 @@ public class FloatStorageSession {
             OffHeapFloatStorage storage =
                     new OffHeapFloatStorage(
                             allocation.getAllocatedSegment()
-
                     );
 
             // STEP 3: Insert initial dummy observations.
-            System.out.println("\nGenerating initial dummy observations...");
+            System.out.println(
+                    "\nGenerating initial dummy observations..."
+            );
 
             DummyMarketDataGenerator.generate(
                     storage,
@@ -64,8 +66,28 @@ public class FloatStorageSession {
                             + storage.getNewestSequence()
             );
 
-            // STEP 4: Start the interactive session.
-            runCommandLoop(storage);
+            /*
+             * STEP 4: Create a separate arena for
+             * Vector API output memory.
+             *
+             * This arena remains open throughout
+             * the interactive session.
+             */
+            try (Arena outputArena = Arena.ofShared()) {
+
+                // STEP 5: Create the public processing service.
+                VectorProcessingService vectorService =
+                        new VectorDataService(
+                                storage,
+                                outputArena
+                        );
+
+                // STEP 6: Start the interactive session.
+                runCommandLoop(
+                        storage,
+                        vectorService
+                );
+            }
 
         } catch (Exception e) {
 
@@ -74,12 +96,12 @@ public class FloatStorageSession {
             );
 
             e.printStackTrace();
-
         }
 
         /*
-         * The try-with-resources block has ended.
-         * OffHeapMemoryAllocation.close() has been invoked.
+         * Both resource blocks have now closed.
+         * Output memory is released first,
+         * followed by the original market-data allocation.
          */
         System.out.println(
                 "\nPricing engine session terminated."
@@ -95,12 +117,11 @@ public class FloatStorageSession {
     // ==================================================
 
     private static void runCommandLoop(
-            OffHeapFloatStorage storage) {
+            OffHeapFloatStorage storage,
+            VectorProcessingService vectorService
+    ) {
 
         Scanner scanner = new Scanner(System.in);
-
-        long nextSequenceToRead =
-                storage.getOldestSequence();
 
         System.out.println(
                 "\nMemory remains allocated and accessible."
@@ -134,6 +155,10 @@ public class FloatStorageSession {
 
                     case "status" -> displayStatus(storage);
 
+                    // ----------------------------------
+                    // Read using logical index.
+                    // Inspection only; does not consume.
+                    // ----------------------------------
                     case "read" -> {
 
                         requireArguments(parts, 2);
@@ -146,6 +171,10 @@ public class FloatStorageSession {
                         );
                     }
 
+                    // ----------------------------------
+                    // Read using absolute sequence.
+                    // Inspection only; does not consume.
+                    // ----------------------------------
                     case "seq" -> {
 
                         requireArguments(parts, 2);
@@ -157,14 +186,21 @@ public class FloatStorageSession {
                                 storage.readBySequence(sequence);
 
                         if (result.isPresent()) {
+
                             displayObservation(result.get());
+
                         } else {
+
                             System.out.println(
                                     "This sequence has not arrived yet."
                             );
                         }
                     }
 
+                    // ----------------------------------
+                    // Search using timestamp.
+                    // Inspection only; does not consume.
+                    // ----------------------------------
                     case "timestamp" -> {
 
                         requireArguments(parts, 2);
@@ -176,42 +212,45 @@ public class FloatStorageSession {
                                 storage.findByTimestamp(timestamp);
 
                         if (result.isPresent()) {
+
                             displayObservation(result.get());
+
                         } else {
+
                             System.out.println(
-                                    "Timestamp not found in retained memory."
+                                    "Timestamp not found in available data."
                             );
                         }
                     }
 
+                    // ----------------------------------
+                    // Read and consume one observation.
+                    // ----------------------------------
                     case "next" -> {
 
-                        /*
-                         * If the consumer has fallen behind the
-                         * circular buffer, skip overwritten sequences.
-                         */
-                        if (nextSequenceToRead <
-                                storage.getOldestSequence()) {
-
-                            System.out.println(
-                                    "Consumer fell behind. "
-                                            + "Skipped overwritten sequences."
-                            );
-
-                            nextSequenceToRead =
-                                    storage.getOldestSequence();
-                        }
+                        long sequence =
+                                storage.getConsumedSequence();
 
                         Optional<StoredMarketData> result =
-                                storage.readBySequence(
-                                        nextSequenceToRead
-                                );
+                                storage.readBySequence(sequence);
 
                         if (result.isPresent()) {
 
                             displayObservation(result.get());
 
-                            nextSequenceToRead++;
+                            /*
+                             * Acknowledge only after the
+                             * observation has been read
+                             * and displayed successfully.
+                             */
+                            storage.advanceConsumedSequence(
+                                    sequence + 1
+                            );
+
+                            System.out.println(
+                                    "Consumer advanced to sequence: "
+                                            + storage.getConsumedSequence()
+                            );
 
                         } else {
 
@@ -221,6 +260,10 @@ public class FloatStorageSession {
                         }
                     }
 
+                    // ----------------------------------
+                    // Read a contiguous batch.
+                    // Inspection only; does not consume.
+                    // ----------------------------------
                     case "batch" -> {
 
                         requireArguments(parts, 3);
@@ -249,12 +292,21 @@ public class FloatStorageSession {
                         }
                     }
 
+                    // ----------------------------------
+                    // Generate additional dummy data.
+                    // ----------------------------------
                     case "generate" -> {
 
                         requireArguments(parts, 2);
 
                         long count =
                                 Long.parseLong(parts[1]);
+
+                        if (count <= 0) {
+                            throw new IllegalArgumentException(
+                                    "Count must be positive."
+                            );
+                        }
 
                         long start = System.nanoTime();
 
@@ -277,6 +329,76 @@ public class FloatStorageSession {
                         );
                     }
 
+                    // ----------------------------------
+                    // Vector API processing.
+                    // Processes and consumes a batch.
+                    // ----------------------------------
+                    case "vector" -> {
+
+                        requireArguments(parts, 3);
+
+                        long firstSequence =
+                                Long.parseLong(parts[1]);
+
+                        long requestedCount =
+                                Long.parseLong(parts[2]);
+
+                        long consumedSequence =
+                                storage.getConsumedSequence();
+
+                        /*
+                         * Enforce sequential consumption.
+                         * This session represents one consumer.
+                         */
+                        if (firstSequence != consumedSequence) {
+
+                            throw new IllegalArgumentException(
+                                    "Expected first sequence: "
+                                            + consumedSequence
+                                            + ". Process batches in sequence order."
+                            );
+                        }
+
+                        /*
+                         * Process the requested batch.
+                         * The service returns the actual
+                         * number of observations processed.
+                         */
+                        ProcessedData result =
+                                vectorService.processBatch(
+                                        firstSequence,
+                                        requestedCount
+                                );
+
+                        /*
+                         * Acknowledge only after successful
+                         * Vector API processing.
+                         */
+                        long nextSequence = Math.addExact(
+                                result.firstSequence(),
+                                result.elementCount()
+                        );
+
+                        storage.advanceConsumedSequence(
+                                nextSequence
+                        );
+
+                        displayProcessedData(result);
+
+                        System.out.println(
+                                "Consumer acknowledged through sequence: "
+                                        + (nextSequence - 1)
+                        );
+
+                        System.out.println(
+                                "Next sequence to consume: "
+                                        + storage.getConsumedSequence()
+                        );
+                    }
+
+                    // ----------------------------------
+                    // Exit the session.
+                    // ----------------------------------
                     case "quit", "exit" -> {
 
                         System.out.println(
@@ -304,6 +426,13 @@ public class FloatStorageSession {
                         "Access rejected: " + e.getMessage()
                 );
 
+            } catch (IllegalStateException e) {
+
+                System.out.println(
+                        "Storage operation rejected: "
+                                + e.getMessage()
+                );
+
             } catch (Exception e) {
 
                 System.out.println(
@@ -314,11 +443,62 @@ public class FloatStorageSession {
     }
 
     // ==================================================
+    // DISPLAY VECTOR API RESULTS
+    // ==================================================
+
+    private static void displayProcessedData(
+            ProcessedData result
+    ) {
+
+        System.out.println(
+                "\n========== VECTOR API RESULTS =========="
+        );
+
+        System.out.println(
+                "First sequence: " + result.firstSequence()
+        );
+
+        System.out.println(
+                "Processed observations: " + result.elementCount()
+        );
+
+        long displayCount = Math.min(
+                result.elementCount(),
+                10
+        );
+
+        System.out.println("\nCalculated results:");
+
+        for (long i = 0; i < displayCount; i++) {
+
+            System.out.printf(
+                    "Sequence: %d | Mid-price: %.4f | Spread: %.4f%n",
+                    result.firstSequence() + i,
+                    result.midPriceAt(i),
+                    result.spreadAt(i)
+            );
+        }
+
+        if (result.elementCount() > displayCount) {
+
+            System.out.println(
+                    "... " + (result.elementCount() - displayCount)
+                            + " more observations processed."
+            );
+        }
+
+        System.out.println(
+                "========================================"
+        );
+    }
+
+    // ==================================================
     // DISPLAY ONE OBSERVATION
     // ==================================================
 
     private static void displayObservation(
-            StoredMarketData data) {
+            StoredMarketData data
+    ) {
 
         System.out.println("\nMarket observation");
 
@@ -352,7 +532,8 @@ public class FloatStorageSession {
     // ==================================================
 
     private static void displayBatch(
-            MarketDataBatch batch) {
+            MarketDataBatch batch
+    ) {
 
         System.out.println("\nContiguous memory batch");
 
@@ -374,7 +555,7 @@ public class FloatStorageSession {
                         + batch.askPrices().byteSize()
         );
 
-        // Display up to three observations from the batch.
+        // Display up to three observations.
         long displayCount = Math.min(
                 batch.elementCount(),
                 3
@@ -394,6 +575,10 @@ public class FloatStorageSession {
         System.out.println(
                 "Batch is available as read-only MemorySegment views."
         );
+
+        System.out.println(
+                "This inspection command does not acknowledge the batch."
+        );
     }
 
     // ==================================================
@@ -401,13 +586,32 @@ public class FloatStorageSession {
     // ==================================================
 
     private static void displayStatus(
-            OffHeapFloatStorage storage) {
+            OffHeapFloatStorage storage
+    ) {
 
-        System.out.println("\n========== ENGINE STATUS ==========");
+        long published = storage.getPublishedSequence();
+        long consumed = storage.getConsumedSequence();
+
+        System.out.println(
+                "\n========== ENGINE STATUS =========="
+        );
 
         System.out.println(
                 "Total observations written: "
                         + storage.getTotalWritten()
+        );
+
+        System.out.println(
+                "Published sequence: " + published
+        );
+
+        System.out.println(
+                "Consumed sequence: " + consumed
+        );
+
+        System.out.println(
+                "Unconsumed observations: "
+                        + (published - consumed)
         );
 
         System.out.println(
@@ -435,6 +639,7 @@ public class FloatStorageSession {
                         + storage.getAllocatedBytes()
                         + " bytes"
         );
+
         System.out.println(
                 "Memory utilization: "
                         + String.format(
@@ -453,7 +658,9 @@ public class FloatStorageSession {
                         + storage.getStorageState()
         );
 
-        System.out.println("===================================");
+        System.out.println(
+                "==================================="
+        );
     }
 
     // ==================================================
@@ -462,7 +669,8 @@ public class FloatStorageSession {
 
     private static void requireArguments(
             String[] parts,
-            int expectedCount) {
+            int expectedCount
+    ) {
 
         if (parts.length != expectedCount) {
 
@@ -481,12 +689,13 @@ public class FloatStorageSession {
         System.out.println("\nAvailable commands:");
 
         System.out.println("status");
-        System.out.println("read <logical-index>");
-        System.out.println("seq <sequence-number>");
-        System.out.println("timestamp <epoch-milliseconds>");
-        System.out.println("next");
-        System.out.println("batch <first-sequence> <count>");
+        System.out.println("read <logical-index>          // inspect");
+        System.out.println("seq <sequence-number>         // inspect");
+        System.out.println("timestamp <epoch-milliseconds> // inspect");
+        System.out.println("next                          // consume one");
+        System.out.println("batch <first-sequence> <count> // inspect only");
         System.out.println("generate <number-of-observations>");
+        System.out.println("vector <first-sequence> <count> // process and consume");
         System.out.println("help");
         System.out.println("quit");
 

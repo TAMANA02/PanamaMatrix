@@ -1,6 +1,7 @@
 
 package processing.vector;
 
+import api.processing.VectorProcessingService;
 import storage.numeric.OffHeapFloatStorage;
 import storage.numeric.MarketDataBatch;
 
@@ -8,7 +9,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.util.Optional;
 
-public class VectorDataService {
+public class VectorDataService implements VectorProcessingService {
 
     private final OffHeapFloatStorage storage;
     private final VectorProcessor processor;
@@ -29,30 +30,14 @@ public class VectorDataService {
         this.outputArena = outputArena;
         this.processor = new VectorProcessor();
     }
+    @Override
+    public ProcessedData process(MarketDataBatch batch) {
 
-    // Retrieve raw data and calculate mid-prices and spreads
-    public ProcessedData processBatch(
-            long firstSequence,
-            long batchSize
-    ) {
-
-        if (firstSequence < 0 || batchSize <= 0) {
+        if (batch == null) {
             throw new IllegalArgumentException(
-                    "Invalid sequence or batch size."
+                    "Batch cannot be null."
             );
         }
-
-        Optional<MarketDataBatch> optionalBatch =
-                storage.readContiguousBatch(
-                        firstSequence,
-                        batchSize
-                );
-
-        MarketDataBatch batch = optionalBatch.orElseThrow(
-                () -> new IllegalArgumentException(
-                        "No market data available for requested sequence."
-                )
-        );
 
         long outputBytes = Math.multiplyExact(
                 batch.elementCount(),
@@ -70,6 +55,28 @@ public class VectorDataService {
                 midPriceOutput,
                 spreadOutput
         );
+    }
+
+    // Retrieve raw data and calculate mid-prices and spreads
+    @Override
+    public ProcessedData processBatch(
+            long firstSequence,
+            long batchSize
+    ) {
+        if (firstSequence < 0 || batchSize <= 0) {
+            throw new IllegalArgumentException(
+                    "Invalid sequence or batch size."
+            );
+        }
+
+        MarketDataBatch batch = storage.readContiguousBatch(
+                firstSequence,
+                batchSize
+        ).orElseThrow(() -> new IllegalArgumentException(
+                "No market data available for requested sequence."
+        ));
+
+        return process(batch);
     }
 
     // Access the underlying processor if additional processing
